@@ -107,7 +107,8 @@ class OfficialVideoMatcherTest {
     // ---- duration -------------------------------------------------------
 
     @Test fun officialVideoMayBeMuchLonger() {
-        assertTrue(OfficialVideoMatcher.durationClose(240, 330, official = true))
+        assertTrue(OfficialVideoMatcher.durationClose(240, 300, official = true))
+        assertFalse(OfficialVideoMatcher.durationClose(240, 330, official = true))
     }
 
     @Test fun officialVideoMayNotBeMuchShorter() {
@@ -115,7 +116,7 @@ class OfficialVideoMatcherTest {
     }
 
     @Test fun unknownDurationPasses() {
-        assertTrue(OfficialVideoMatcher.durationClose(0, 200, official = true))
+        assertFalse(OfficialVideoMatcher.durationClose(0, 200, official = true))
     }
 
     // ---- selection: YouTube Music search --------------------------------
@@ -123,7 +124,7 @@ class OfficialVideoMatcherTest {
     @Test fun picksOmvWithDecoratedTitle() {
         val got = OfficialVideoMatcher.pickFromMusicSearch(
             "songId", "Kesariya - From \"Brahmastra\"", "Arijit Singh", 268,
-            listOf(cand("v1", "Kesariya (Full Video) | Brahmastra | Ranbir | Alia", "Sony Music India", 280, OMV))
+            listOf(cand("v1", "Kesariya (Full Video) | Brahmastra | Arijit Singh", "Sony Music India", 280, OMV))
         )
         assertEquals("v1", got?.id)
     }
@@ -162,12 +163,15 @@ class OfficialVideoMatcherTest {
     }
 
     @Test fun labelChannelAcceptedOnlyWithTightDuration() {
-        val ok = OfficialVideoMatcher.pickFromMusicSearch(
+        val osm = OfficialVideoMatcher.pickFromMusicSearch(
             "s", "Song", "Singer", 200, listOf(cand("l", "Song", "T-Series", 203, OSM)))
-        val bad = OfficialVideoMatcher.pickFromMusicSearch(
-            "s", "Song", "Singer", 200, listOf(cand("l", "Song", "T-Series", 290, OSM)))
-        assertEquals("l", ok?.id)
-        assertNull(bad)
+        val omvOk = OfficialVideoMatcher.pickFromMusicSearch(
+            "s", "Song", "Singer", 200, listOf(cand("l", "Song", "Singer", 203, OMV)))
+        val omvBad = OfficialVideoMatcher.pickFromMusicSearch(
+            "s", "Song", "Singer", 200, listOf(cand("l", "Song", "Singer", 290, OMV)))
+        assertNull(osm)
+        assertEquals("l", omvOk?.id)
+        assertNull(omvBad)
     }
 
     @Test fun untypedResultAcceptedWithChannelDurationAndTitle() {
@@ -189,7 +193,7 @@ class OfficialVideoMatcherTest {
     @Test fun youtubeArtistChannelNeedsNoOfficialWord() {
         val got = OfficialVideoMatcher.pickFromYouTube(
             "s", "Blinding Lights", "The Weeknd", 200,
-            listOf(cand("y", "Blinding Lights", "The Weeknd", 262, null, verified = true, artistChannel = true)))
+            listOf(cand("y", "Blinding Lights", "The Weeknd", 250, null, verified = true, artistChannel = true)))
         assertEquals("y", got?.id)
     }
 

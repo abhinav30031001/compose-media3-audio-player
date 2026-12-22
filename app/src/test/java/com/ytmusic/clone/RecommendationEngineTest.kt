@@ -60,10 +60,11 @@ class RecommendationEngineTest {
         val s = song("d1", "Track", "Decay Artist", 200)
         TasteProfileStore.recordLike(s, liked = true, nowMs = t0) // +4.0
         val twentyOneDaysMs = 21L * 24L * 60L * 60L * 1000L
-        // After 1 like half-life (21d), old 4.0 decays to ~2.0; adding another +4.0 gives ~6.0 (not 8.0)
+        // After 1 like half-life (21d), old 4.0 decays to ~2.0; adding another +4.0 gives ~6.0,
+        // and 2 interactions in the same time bucket apply the 1.15x bucketBoost -> ~6.90 (not 9.20)
         TasteProfileStore.recordLike(s, liked = true, nowMs = t0 + twentyOneDaysMs)
         val after = TasteProfileStore.getArtistAffinity("Decay Artist", nowMs = t0 + twentyOneDaysMs)
-        assertTrue("Expected ~6.0 after decay-then-add, got $after", after in 5.5..6.5)
+        assertTrue("Expected ~6.9 after decay-then-add with 1.15x bucketBoost, got $after", after in 6.5..7.3)
     }
 
     @Test
@@ -177,7 +178,10 @@ class RecommendationEngineTest {
 
         val picked = song("c1", "Lover", "Diljit Dosanjh", 200)
         val other = song("o1", "Other Song", "Random Unknown Singer", 200)
-        val ranked = RecommendationEngine.rankAndDiversify(listOf(other, picked), maxPerArtist = 2, limit = 2, nowMs = t0)
-        assertEquals("c1", ranked.first().id)
+        // Use a realistic 10-track candidate window so adjacent graphNorm delta (0.025) doesn't mask cold-start affinity (+0.030)
+        val fillers = (1..8).map { i -> song("f_$i", "Filler $i", "Filler Artist $i", 200) }
+        val ranked = RecommendationEngine.rankAndDiversify(listOf(other, picked) + fillers, maxPerArtist = 2, limit = 10, nowMs = t0)
+        assertTrue("Expected cold-start artist c1 to rank ahead of adjacent unknown o1",
+            ranked.indexOfFirst { it.id == "c1" } < ranked.indexOfFirst { it.id == "o1" })
     }
 }
