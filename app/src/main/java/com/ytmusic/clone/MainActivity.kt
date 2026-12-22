@@ -1,4 +1,124 @@
-package com.ytmusic.clone
+        pendingUpdate?.let { info ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = YtSurface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF333333)),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .fillMaxWidth()
+                    .zIndex(10f)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = YtPrimaryRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isDownloadingUpdate) {
+                                    if (updateProgress < 100) "Downloading ${info.tagName}… $updateProgress%"
+                                    else "Verified! Opening installer…"
+                                } else {
+                                    "Update ${info.tagName} available"
+                                },
+                                color = YtTextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = updateError ?: if (isDownloadingUpdate) {
+                                    "Checking release key signature"
+                                } else {
+                                    "Tap to install · notes in Settings"
+                                },
+                                color = if (updateError != null) Color(0xFFFF5252) else YtTextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        if (!isDownloadingUpdate) {
+                            Button(
+                                onClick = {
+                                    isDownloadingUpdate = true
+                                    updateError = null
+                                    updateProgress = 0
+                                    scope.launch {
+                                        val res = AppUpdater.downloadAndVerify(context, info) { pct ->
+                                            updateProgress = pct
+                                        }
+                                        isDownloadingUpdate = false
+                                        res.onSuccess { apkFile ->
+                                            when (val install = AppUpdater.launchInstall(context, apkFile)) {
+                                                is AppUpdater.InstallResult.Launched -> pendingUpdate = null
+                                                is AppUpdater.InstallResult.PermissionSettingsOpened -> {
+                                                    android.widget.Toast.makeText(
+                                                        context,
+                                                        "Allow installs from this app, then tap Update again.",
+                                                        android.widget.Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
+                                                is AppUpdater.InstallResult.Error -> updateError = install.message
+                                            }
+                                        }.onFailure { err ->
+                                            updateError = err.message ?: "Update failed"
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = YtPrimaryRed),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = "Update",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    pendingUpdate = null
+                                    updateError = null
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss update",
+                                    tint = YtTextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (isDownloadingUpdate) {
+                        LinearProgressIndicator(
+                            progress = { (updateProgress / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp),
+                            color = YtPrimaryRed,
+                            trackColor = YtSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }package com.ytmusic.clone
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -26,7 +146,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier

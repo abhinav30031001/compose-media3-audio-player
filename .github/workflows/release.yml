@@ -27,6 +27,17 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Check tag matches versionName
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          APP_VER="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "Tag version: $TAG_VER | app/build.gradle.kts versionName: $APP_VER"
+          if [ "$TAG_VER" != "$APP_VER" ]; then
+            echo "::error::Tag v$TAG_VER does NOT match versionName \"$APP_VER\" in app/build.gradle.kts!"
+            exit 1
+          fi
+
       - name: Make gradlew executable
         run: chmod +x gradlew
 
@@ -60,9 +71,9 @@ jobs:
           ls -lh "$APK"
           APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n1)"
           if [ -n "$APKSIGNER" ]; then
-            CERT_HEX="$("$APKSIGNER" verify --print-certs "$APK" | grep -i "SHA-256 digest" | head -n1 | awk -F': ' '{print toupper($2)}' | tr -d ': ')"
+            CERT_HEX="$("$APKSIGNER" verify --print-certs "$APK" | grep -i "SHA-256 digest" | head -n1 | awk '{print toupper($NF)}' | tr -d ':')"
           else
-            CERT_HEX="$(keytool -printcert -jarfile "$APK" | grep -i "SHA256:" | head -n1 | awk '{print toupper($2)}' | tr -d ':')"
+            CERT_HEX="$(keytool -printcert -jarfile "$APK" | grep -i "SHA256:" | head -n1 | awk '{print toupper($NF)}' | tr -d ':')"
           fi
           EXPECTED="B2A60C4DD265A2463A86345E5DE00FACEB61CAEB8E609DC53E66F7FD2435F36A"
           echo "APK cert SHA-256: $CERT_HEX"
