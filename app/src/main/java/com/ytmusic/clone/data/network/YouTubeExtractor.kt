@@ -143,6 +143,42 @@ object YouTubeExtractor {
         }
     }
 
+    private val ARTIST_NOISE_SUFFIX_REGEX = Regex(
+        "\\s+(?:all\\s+songs?|new\\s+songs?|latest\\s+songs?|best\\s+songs?|top\\s+songs?|songs?|official|lyrics?|playlist|audio|video|status|mashup|lofi|dj|remix|ringtone|full\\s+album|album)\\b.*$",
+        RegexOption.IGNORE_CASE
+    )
+
+    suspend fun getArtistSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) return@withContext emptyList()
+        val raw = getSearchSuggestions(trimmed)
+        if (raw.isEmpty()) return@withContext emptyList()
+        val seen = LinkedHashSet<String>()
+        val out = mutableListOf<String>()
+        for (item in raw) {
+            val cleaned = ARTIST_NOISE_SUFFIX_REGEX.replace(item.trim(), "").trim()
+            if (cleaned.length < 2) continue
+            val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (words.isEmpty() || words.size > 4) continue
+            val formatted = words.joinToString(" ") { w ->
+                when {
+                    w.all { it.isUpperCase() } && w.length <= 3 -> w
+                    w.any { it.isUpperCase() } -> w
+                    w.length <= 2 && w.equals("ap", ignoreCase = true) -> "AP"
+                    w.length <= 2 && w.equals("dj", ignoreCase = true) -> "DJ"
+                    w.length <= 2 && w.equals("mc", ignoreCase = true) -> "MC"
+                    else -> w.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+                }
+            }
+            val key = formatted.lowercase()
+            if (seen.add(key)) {
+                out.add(formatted)
+                if (out.size >= 8) break
+            }
+        }
+        out
+    }
+
     suspend fun searchSongs(query: String): List<Song> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
@@ -227,48 +263,57 @@ object YouTubeExtractor {
         }
     }
 
-    suspend fun fetchSimilarSongs(videoId: String, artistHint: String? = null): List<Song> = withContext(Dispatchers.IO) {
+    suspend fun fetchSimilarSongs(
+        videoId: String,
+        artistHint: String? = null,
+        maxPages: Int = 1
+    ): List<Song> = withContext(Dispatchers.IO) {
         try {
             val remixVer = ExtractorPrefs.getRemixVersion()
             val headers = remixHeaders(remixVer)
-
-            val nextBody = JsonObject().apply {
-                add("context", baseContext(remixClientJson(remixVer)))
-                addProperty("videoId", videoId)
-                addProperty("isAudioOnly", true)
-            }
-            val nextText = postJson(MUSIC_NEXT_URL, nextBody, headers)
             val songs = mutableListOf<Song>()
             val seen = HashSet<String>()
             seen.add(videoId)
 
-            if (nextText != null) {
-                val nextJson = parseObject(nextText)
-                if (nextJson != null) {
-                    val panelRenderers = mutableListOf<JsonObject>()
-                    collectPanelRenderers(nextJson, panelRenderers)
-
-                    for (r in panelRenderers) {
-                        val id = r.get("videoId")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
-                        if (!seen.add(id)) continue
-
-                        val title = runsToString(r.get("title")).trim()
-                        if (title.isEmpty()) continue
-
-                        val artistRuns = runsToString(r.get("longBylineText") ?: r.get("shortBylineText"))
-                        val artist = artistRuns.split("•").firstOrNull()?.trim()?.ifEmpty { "Unknown Artist" } ?: "Unknown Artist"
-
-                        val durationText = runsToString(r.get("lengthText")).trim()
-                        val duration = parseDuration(durationText) ?: 0L
-
-                        val rawThumb = r.getAsJsonObject("thumbnail")?.getAsJsonArray("thumbnails")
-                            ?.lastOrNull()?.takeIf { it.isJsonObject }?.asJsonObject?.get("url")?.asString
-                            ?: "https://i.ytimg.com/vi/$id/sddefault.jpg"
-                        val thumb = ThumbnailUtils.upgrade(rawThumb)
-
-                        songs.add(Song(id = id, title = title, artist = artist, durationSeconds = duration, thumbnailUrl = thumb))
+            var continuation: String? = null
+            for (pageIdx in 0 until maxPages.coerceIn(1, 2)) {
+                val nextBody = JsonObject().apply {
+                    add("context", baseContext(remixClientJson(remixVer)))
+                    if (continuation == null) {
+                        addProperty("videoId", videoId)
+                        addProperty("isAudioOnly", true)
+                    } else {
+                        addProperty("continuation", continuation)
                     }
                 }
+                val nextText = postJson(MUSIC_NEXT_URL, nextBody, headers) ?: break
+                val nextJson = parseObject(nextText) ?: break
+
+                val panelRenderers = mutableListOf<JsonObject>()
+                collectPanelRenderers(nextJson, panelRenderers)
+                for (r in panelRenderers) {
+                    val id = r.get("videoId")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
+                    if (!seen.add(id)) continue
+
+                    val title = runsToString(r.get("title")).trim()
+                    if (title.isEmpty()) continue
+
+                    val artistRuns = runsToString(r.get("longBylineText") ?: r.get("shortBylineText"))
+                    val artist = artistRuns.split("•").firstOrNull()?.trim()?.ifEmpty { "Unknown Artist" } ?: "Unknown Artist"
+
+                    val durationText = runsToString(r.get("lengthText")).trim()
+                    val duration = parseDuration(durationText) ?: 0L
+
+                    val rawThumb = r.getAsJsonObject("thumbnail")?.getAsJsonArray("thumbnails")
+                        ?.lastOrNull()?.takeIf { it.isJsonObject }?.asJsonObject?.get("url")?.asString
+                        ?: "https://i.ytimg.com/vi/$id/sddefault.jpg"
+                    val thumb = ThumbnailUtils.upgrade(rawThumb)
+
+                    songs.add(Song(id = id, title = title, artist = artist, durationSeconds = duration, thumbnailUrl = thumb))
+                }
+
+                continuation = extractNextRadioContinuation(nextJson)
+                if (continuation.isNullOrBlank()) break
             }
 
             // Fallback: if YouTube next queue returned fewer than 3 items, query artist radio / top tracks
@@ -282,6 +327,82 @@ object YouTubeExtractor {
             Log.w(TAG, "fetchSimilarSongs failed: ${e.javaClass.simpleName}")
             emptyList()
         }
+    }
+
+    suspend fun fetchBrowseCharts(browseId: String = "FEmusic_charts"): List<Song> = withContext(Dispatchers.IO) {
+        try {
+            val remixVer = ExtractorPrefs.getRemixVersion()
+            val headers = remixHeaders(remixVer)
+            val body = JsonObject().apply {
+                add("context", baseContext(remixClientJson(remixVer)))
+                addProperty("browseId", browseId)
+            }
+            val raw = postJson(MUSIC_BROWSE_URL, body, headers) ?: return@withContext emptyList()
+            val json = parseObject(raw) ?: return@withContext emptyList()
+            val items = mutableListOf<JsonObject>()
+            collectMusicResponsiveItems(json, items)
+            val songs = mutableListOf<Song>()
+            val seen = HashSet<String>()
+            for (r in items) {
+                val id = extractVideoIdFromRenderer(r) ?: continue
+                if (!seen.add(id)) continue
+                val cols = r.get("flexColumns")?.takeIf { it.isJsonArray }?.asJsonArray ?: continue
+                val title = cols.getOrNull(0)?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("musicResponsiveListItemFlexColumnRenderer")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.let { runsToString(it.get("text")) }?.trim().orEmpty()
+                if (title.isEmpty()) continue
+                val artist = cols.getOrNull(1)?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("musicResponsiveListItemFlexColumnRenderer")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.let { runsToString(it.get("text")) }?.split("•")?.firstOrNull()?.trim()
+                    ?.ifEmpty { "Unknown Artist" } ?: "Unknown Artist"
+                val rawThumb = r.get("thumbnail")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("musicThumbnailRenderer")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("thumbnail")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("thumbnails")?.takeIf { it.isJsonArray }?.asJsonArray
+                    ?.lastOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("url")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?: "https://i.ytimg.com/vi/$id/sddefault.jpg"
+                songs.add(Song(id = id, title = title, artist = artist, durationSeconds = 0L, thumbnailUrl = ThumbnailUtils.upgrade(rawThumb)))
+            }
+            songs
+        } catch (e: Exception) {
+            Log.w(TAG, "fetchBrowseCharts failed: ${e.javaClass.simpleName}")
+            emptyList()
+        }
+    }
+
+    private fun JsonArray.getOrNull(idx: Int): JsonElement? =
+        if (idx in 0 until size()) get(idx) else null
+
+    private fun collectMusicResponsiveItems(el: JsonElement, out: MutableList<JsonObject>) {
+        when {
+            el.isJsonObject -> for ((k, v) in el.asJsonObject.entrySet()) {
+                if (k == "musicResponsiveListItemRenderer" && v.isJsonObject) out.add(v.asJsonObject)
+                else collectMusicResponsiveItems(v, out)
+            }
+            el.isJsonArray -> el.asJsonArray.forEach { collectMusicResponsiveItems(it, out) }
+        }
+    }
+
+    private fun extractNextRadioContinuation(el: JsonElement): String? {
+        when {
+            el.isJsonObject -> {
+                val obj = el.asJsonObject
+                obj.getAsJsonObject("nextRadioContinuationData")?.get("continuation")
+                    ?.takeIf { it.isJsonPrimitive }?.asString?.let { return it }
+                obj.getAsJsonObject("nextContinuationData")?.get("continuation")
+                    ?.takeIf { it.isJsonPrimitive }?.asString?.let { return it }
+                for ((_, v) in obj.entrySet()) {
+                    extractNextRadioContinuation(v)?.let { return it }
+                }
+            }
+            el.isJsonArray -> {
+                for (item in el.asJsonArray) {
+                    extractNextRadioContinuation(item)?.let { return it }
+                }
+            }
+        }
+        return null
     }
 
     private fun runsToString(el: JsonElement?): String {
@@ -350,10 +471,18 @@ object YouTubeExtractor {
             if (!seen.add(id)) continue
 
             val title = flexRuns(r, 0).firstOrNull() ?: continue
-            val details = flexRuns(r, 1).map { it.trim() }.filter { it.isNotEmpty() && it != "•" }
-            val artist = details.firstOrNull { it.lowercase() !in setOf("song", "video", "single", "ep", "album") }
-                ?: "Unknown Artist"
-            val duration = details.lastOrNull()?.let { parseDuration(it) } ?: 0L
+            val subtitleSegments = flexRuns(r, 1).joinToString("")
+                .split("•")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val artist = subtitleSegments.firstOrNull { seg ->
+                val low = seg.lowercase()
+                low !in setOf("song", "video", "single", "ep", "album") &&
+                    parseDuration(seg) == null &&
+                    !low.endsWith("plays") &&
+                    !low.endsWith("views")
+            } ?: "Unknown Artist"
+            val duration = subtitleSegments.lastOrNull()?.let { parseDuration(it) } ?: 0L
 
             if (isUnofficialVideoNoise(title, duration, query)) continue
 
@@ -578,8 +707,7 @@ object YouTubeExtractor {
                     videoId = videoId,
                     skipFailed = skipClients.isNotEmpty(),
                     recordBreaker = recordBreaker,
-                    forceFreshPlayer = forceFresh,
-                    excludedTierIds = skipClients
+                    forceFreshPlayer = forceFresh
                 )
             }
         }

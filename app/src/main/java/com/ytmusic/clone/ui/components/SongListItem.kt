@@ -171,13 +171,14 @@ private fun SongListItemBody(
     var menuOpen by remember { mutableStateOf(false) }
     var showPicker by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var pendingExportSong by remember { mutableStateOf<Song?>(null) }
+    var pendingExportSongId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("audio/*")
     ) { uri ->
-        val targetSong = pendingExportSong
-        pendingExportSong = null
+        val targetId = pendingExportSongId
+        pendingExportSongId = null
+        val targetSong = targetId?.let { id -> downloaded.firstOrNull { it.id == id } ?: song.takeIf { it.id == id } }
         if (uri != null && targetSong != null) {
             Toast.makeText(context, "Exporting \"${targetSong.title}\"...", Toast.LENGTH_SHORT).show()
             DownloadManager.exportSongToUri(context, targetSong, uri) { ok, err ->
@@ -290,6 +291,11 @@ private fun SongListItemBody(
                 onDismissRequest = { menuOpen = false },
                 modifier = Modifier.background(YtSurfaceVariant)
             ) {
+                SongMenuRow("Start radio", Icons.Default.GraphicEq) {
+                    menuOpen = false
+                    Toast.makeText(context, "Starting ${song.title} radio…", Toast.LENGTH_SHORT).show()
+                    MusicPlayerManager.startSmartRadio(context, song)
+                }
                 SongMenuRow("Play next", Icons.Default.SkipNext) {
                     menuOpen = false
                     MusicPlayerManager.playNextInQueue(song)
@@ -325,7 +331,7 @@ private fun SongListItemBody(
                     SongMenuRow("Export to device (SAF)", Icons.Default.SaveAlt) {
                         menuOpen = false
                         val fullSong = downloaded.firstOrNull { it.id == song.id } ?: song
-                        pendingExportSong = fullSong
+                        pendingExportSongId = fullSong.id
                         val defaultName = DownloadManager.sanitizeExportFileName(fullSong)
                         exportLauncher.launch(defaultName)
                     }
@@ -338,17 +344,21 @@ private fun SongListItemBody(
                         menuOpen = false
                         Toast.makeText(context, "Downloading...", Toast.LENGTH_SHORT).show()
                         DownloadManager.downloadSong(context, song) { ok ->
-                            Toast.makeText(
-                                context,
-                                if (ok) "Downloaded for offline playback!" else "Download failed",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            if (ok) {
+                                Toast.makeText(context, "Downloaded for offline playback!", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
                 }
                 SongMenuRow("Share", Icons.Default.Share) {
                     menuOpen = false
                     shareSong(context, song)
+                }
+                SongMenuRow("Not interested", Icons.Default.Close) {
+                    menuOpen = false
+                    com.ytmusic.clone.data.local.TasteProfileStore.recordNotInterested(song)
+                    com.ytmusic.clone.data.network.RecommendationEngine.clearCache()
+                    Toast.makeText(context, "Got it — recommendations updated", Toast.LENGTH_SHORT).show()
                 }
             }
         }

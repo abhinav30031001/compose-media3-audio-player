@@ -60,7 +60,16 @@ class MusicPlayerService : MediaLibraryService() {
 
         const val ACTION_TOGGLE_LIKE = "com.ytmusic.clone.ACTION_TOGGLE_LIKE"
         const val ACTION_CYCLE_REPEAT = "com.ytmusic.clone.ACTION_CYCLE_REPEAT"
-        const val ACTION_ENSURE_FOREGROUND = "com.ytmusic.clone.ACTION_ENSURE_FOREGROUND"
+                const val ACTION_ENSURE_FOREGROUND = "com.ytmusic.clone.ACTION_ENSURE_FOREGROUND"
+
+        fun isNotificationVisible(context: Context): Boolean {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+            return try {
+                nm.activeNotifications.any { it.id == NOTIFICATION_ID }
+            } catch (_: Exception) {
+                false
+            }
+        }
 
         val CUSTOM_COMMAND_TOGGLE_LIKE = SessionCommand(ACTION_TOGGLE_LIKE, Bundle.EMPTY)
         val CUSTOM_COMMAND_CYCLE_REPEAT = SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY)
@@ -142,20 +151,31 @@ class MusicPlayerService : MediaLibraryService() {
             MusicPlayerManager.isPlaying.value ||
             MusicPlayerManager.isBuffering.value ||
             exoPlayer?.playWhenReady == true
-        if (isPlaybackActive && !media3NotificationActive) {
+        val notifMissing = !isNotificationVisible(this)
+        if (isPlaybackActive && (!media3NotificationActive || notifMissing)) {
             ensureForeground()
         }
         super.onStartCommand(intent, flags, startId)
+        if (isPlaybackActive && notifMissing) {
+            mediaLibrarySession?.let { session ->
+                mainHandler.post {
+                    try {
+                        super.onUpdateNotification(session, true)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
         return START_STICKY
     }
 
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
-        media3NotificationActive = true
         val keepForeground = startInForegroundRequired ||
             MusicPlayerManager.isPlaying.value ||
             MusicPlayerManager.isBuffering.value ||
             MusicPlayerManager.isTransitioningTrack() ||
             exoPlayer?.playWhenReady == true
+        media3NotificationActive = keepForeground
         super.onUpdateNotification(session, keepForeground)
     }
 
@@ -207,6 +227,7 @@ class MusicPlayerService : MediaLibraryService() {
         // IMPORTANT: do NOT release the player here. It is the app-wide singleton owned by
         // MusicPlayerManager; releasing it left a dead player behind and every later
         // song looked "stuck" until the app process was killed.
+        media3NotificationActive = false
         mediaLibrarySession?.release()
         mediaLibrarySession = null
         activeSession = null

@@ -41,7 +41,12 @@ import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun QueuePanel(onClose: () -> Unit) {
+internal fun QueuePanel(
+    onClose: () -> Unit,
+    onHeaderDragStart: () -> Unit = {},
+    onHeaderDrag: (Float) -> Unit = {},
+    onHeaderDragEnd: (Float) -> Unit = {}
+) {
     val context = LocalContext.current
     val queue by MusicPlayerManager.queue.collectAsState()
     val current by MusicPlayerManager.currentSong.collectAsState()
@@ -120,10 +125,16 @@ internal fun QueuePanel(onClose: () -> Unit) {
         }
     }
 
+    var headerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val latestHeaderDragStart by rememberUpdatedState(onHeaderDragStart)
+    val latestHeaderDrag by rememberUpdatedState(onHeaderDrag)
+    val latestHeaderDragEnd by rememberUpdatedState(onHeaderDragEnd)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .zIndex(10f)
+            .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
             .background(YtBackground)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -132,11 +143,72 @@ internal fun QueuePanel(onClose: () -> Unit) {
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Queue Header
+        // Queue Header (supports 1:1 finger-following swipe-down to dismiss)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { headerCoords = it }
+                .pointerInput(Unit) {
+                    var lastRootY = 0f
+                    var hasLastRootY = false
+                    var firstDragEvent = true
+                    val tracker = VelocityTracker()
+                    detectVerticalDragGestures(
+                        onDragStart = { startOffset ->
+                            val c = headerCoords
+                            if (c != null && c.isAttached) {
+                                lastRootY = c.localToRoot(startOffset).y
+                                hasLastRootY = true
+                            } else {
+                                hasLastRootY = false
+                            }
+                            tracker.resetTracking()
+                            firstDragEvent = true
+                            latestHeaderDragStart()
+                        },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            val c = headerCoords
+                            val rootY = if (c != null && c.isAttached) c.localToRoot(change.position).y else null
+                            // v7.63: first event shares onDragStart's position (root-delta would be 0) -> use local overshoot
+                            val rootDy = if (!firstDragEvent && rootY != null && hasLastRootY) rootY - lastRootY else dragAmount
+                            firstDragEvent = false
+                            if (rootY != null) {
+                                lastRootY = rootY
+                                hasLastRootY = true
+                                tracker.addPosition(change.uptimeMillis, Offset(0f, rootY))
+                            }
+                            latestHeaderDrag(rootDy)
+                        },
+                        onDragEnd = {
+                            latestHeaderDragEnd(tracker.calculateVelocity().y)
+                            hasLastRootY = false
+                        },
+                        onDragCancel = {
+                            latestHeaderDragEnd(0f)
+                            hasLastRootY = false
+                        }
+                    )
+                }
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, bottom = 2.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(YtTextSecondary.copy(alpha = 0.4f))
+                )
+            }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onClose) {
@@ -176,6 +248,7 @@ internal fun QueuePanel(onClose: () -> Unit) {
                     fontWeight = FontWeight.Medium
                 )
             }
+        }
         }
 
         // Infinite Autoplay (Similar Song Radio) Switch

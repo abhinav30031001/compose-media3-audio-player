@@ -25,14 +25,15 @@ import android.content.Context
 import android.content.Intent
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
+import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
+import android.os.Build
 import android.media.audiofx.Virtualizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -63,7 +64,6 @@ import com.ytmusic.clone.data.network.DefaultResolverChain
 import com.ytmusic.clone.data.network.Resolved
 import com.ytmusic.clone.data.network.TierCircuitBreaker
 import com.ytmusic.clone.data.network.VisionOsHlsResolver
-import com.ytmusic.clone.data.network.WebSafariAuthHlsResolver
 import com.ytmusic.clone.data.network.VisionOsPlayerClient
 import com.ytmusic.clone.data.network.VisionOsProfile
 import com.ytmusic.clone.data.network.OfficialVideoMatcher
@@ -196,6 +196,13 @@ object MusicPlayerManager {
     // True while the loaded stream really contains video (so failover keeps video as video).
     private var currentIsVideoStream = false
     private var currentVideoId: String? = null
+    @Volatile private var activePlaySource: String? = null
+    @Volatile private var lastOutcomeSongId: String? = null
+    @Volatile private var lastOutcomeTs: Long = 0L
+
+    fun setActivePlaySource(source: String?) {
+        activePlaySource = source
+    }
     private var hasRetriedWrongVideo = false
     private var videoFallbackCountForTrack = 0
     private var lastVideoFallbackToastSongId: String? = null
@@ -650,7 +657,7 @@ object MusicPlayerManager {
         isFetchingAutoplay = true
         scope.launch {
             try {
-                val similar = YouTubeExtractor.fetchSimilarSongs(seedSong.id, seedSong.artist)
+                val similar = com.ytmusic.clone.data.network.RecommendationEngine.buildSmartRadio(seedSong)
                 val currentIds = _queue.value.map { it.id }.toSet()
                 val fresh = similar.filter { it.id !in currentIds }
                 if (fresh.isNotEmpty()) {
@@ -672,6 +679,11 @@ object MusicPlayerManager {
     private val _isNormalizationEnabled = MutableStateFlow(true)
     val isNormalizationEnabledFlow = _isNormalizationEnabled.asStateFlow()
     private var equalizer: Equalizer? = null
+    private var dynamicsProcessing: DynamicsProcessing? = null
+    private val _isUsingDynamicsProcessing = MutableStateFlow(false)
+    val isUsingDynamicsProcessing = _isUsingDynamicsProcessing.asStateFlow()
+    private val tenBandFreqsHz = listOf(31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+    private val tenBandCutoffsHz = floatArrayOf(45f, 90f, 180f, 355f, 710f, 1400f, 2800f, 5600f, 11200f, 20000f)
     private var bassBoost: BassBoost? = null
     private var virtualizer: Virtualizer? = null
 
@@ -697,6 +709,12 @@ object MusicPlayerManager {
         val sid = player.audioSessionId
         if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
             initAudioEffects(sid)
+        } else if (_eqBands.value.isEmpty()) {
+            val prefs = context.applicationContext.getSharedPreferences("audio_fx_prefs", Context.MODE_PRIVATE)
+            val defaultFreqs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) tenBandFreqsHz else listOf(60, 230, 910, 3600, 14000)
+            _eqBands.value = defaultFreqs.mapIndexed { i, f ->
+                EqBand(i, f, prefs.getInt("band_$i", 0).toShort())
+            }
         }
     }
 
@@ -715,6 +733,11 @@ object MusicPlayerManager {
             virtualizer?.enabled = false
             virtualizer?.release()
             virtualizer = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                dynamicsProcessing?.release()
+                dynamicsProcessing = null
+            }
+            _isUsingDynamicsProcessing.value = false
         } catch (_: Exception) {}
     }
 
@@ -728,8 +751,9 @@ object MusicPlayerManager {
                 _eqEnabled.value = savedEq
                 if (!savedEq) {
                     releaseDspEffectsOnly()
-                    if (_eqBands.value.isEmpty()) {
-                        val defaultFreqs = listOf(60, 230, 910, 3600, 14000)
+                    val expectedCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) 10 else 5
+                    if (_eqBands.value.size != expectedCount) {
+                        val defaultFreqs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) tenBandFreqsHz else listOf(60, 230, 910, 3600, 14000)
                         _eqBands.value = defaultFreqs.mapIndexed { i, f ->
                             EqBand(i, f, prefs.getInt("band_$i", 0).toShort())
                         }
@@ -746,7 +770,46 @@ object MusicPlayerManager {
                 } catch (_: Exception) {}
             }
 
-            try {
+            var dpInitialized = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    dynamicsProcessing?.release()
+                    dynamicsProcessing = null
+                    val cfg = DynamicsProcessing.Config.Builder(
+                        DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                        2,
+                        true, 10,
+                        false, 0,
+                        false, 0,
+                        true
+                    ).build()
+                    val dp = DynamicsProcessing(100, sessionId, cfg)
+                    dp.setPreEqAllChannelsTo(DynamicsProcessing.Eq(true, true, 10))
+                    val prefs = appContext?.getSharedPreferences("audio_fx_prefs", Context.MODE_PRIVATE)
+                    val dpBands = mutableListOf<EqBand>()
+                    for (i in 0 until 10) {
+                        val savedMb = prefs?.getInt("band_$i", 0)?.toShort() ?: 0
+                        dpBands.add(EqBand(i, tenBandFreqsHz[i], savedMb))
+                        dp.setPreEqBandAllChannelsTo(
+                            i,
+                            DynamicsProcessing.EqBand(true, tenBandCutoffsHz[i], savedMb / 100f)
+                        )
+                    }
+                    val limiter = DynamicsProcessing.Limiter(true, true, 0, 1f, 60f, 4f, -0.5f, 0f)
+                    dp.setLimiterAllChannelsTo(limiter)
+                    val hasNonZero = dpBands.any { it.levelMillibels != 0.toShort() }
+                    dp.enabled = _eqEnabled.value && hasNonZero
+                    dynamicsProcessing = dp
+                    _isUsingDynamicsProcessing.value = true
+                    _eqBands.value = dpBands
+                    dpInitialized = true
+                } catch (e: Throwable) {
+                    Log.w(TAG, "DynamicsProcessing unavailable on session $sessionId, falling back to 5-band Equalizer", e)
+                    _isUsingDynamicsProcessing.value = false
+                }
+            }
+
+            if (!dpInitialized) try {
                 equalizer?.release()
                 val hasNonZero = _eqBands.value.any { it.levelMillibels != 0.toShort() }
                 val eq = Equalizer(100, sessionId).apply {
@@ -807,7 +870,7 @@ object MusicPlayerManager {
             }
 
             loadSavedEqSettings()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "initAudioEffects failed", e)
         }
     }
@@ -827,25 +890,41 @@ object MusicPlayerManager {
 
     fun setBandLevel(bandIndex: Int, levelMillibels: Short, saveToDisk: Boolean = true, isManualAdjustment: Boolean = false) {
         try {
+            var needInit = false
             if (isManualAdjustment && !_eqEnabled.value && levelMillibels != 0.toShort()) {
                 _eqEnabled.value = true
+                needInit = (dynamicsProcessing == null && equalizer == null)
             }
             _eqBands.value = _eqBands.value.map { band ->
                 if (band.index == bandIndex) band.copy(levelMillibels = levelMillibels) else band
             }
             val hasNonZero = _eqBands.value.any { it.levelMillibels != 0.toShort() }
-            equalizer?.let { eq ->
-                val range = try { eq.bandLevelRange } catch (_: Exception) { shortArrayOf(-1500, 1500) }
-                val min = range[0]
-                val max = range[1]
-                val clamped = levelMillibels.coerceIn(min, max)
-                eq.setBandLevel(bandIndex.toShort(), clamped)
-                eq.enabled = _eqEnabled.value && hasNonZero
+            val dp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) dynamicsProcessing else null
+            if (dp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && bandIndex in 0 until 10) {
+                val clamped = levelMillibels.coerceIn(-1500, 1500)
+                dp.setPreEqBandAllChannelsTo(
+                    bandIndex,
+                    DynamicsProcessing.EqBand(true, tenBandCutoffsHz[bandIndex], clamped / 100f)
+                )
+                dp.enabled = _eqEnabled.value && hasNonZero
+            } else {
+                equalizer?.let { eq ->
+                    val range = try { eq.bandLevelRange } catch (_: Exception) { shortArrayOf(-1500, 1500) }
+                    val min = range[0]
+                    val max = range[1]
+                    val clamped = levelMillibels.coerceIn(min, max)
+                    eq.setBandLevel(bandIndex.toShort(), clamped)
+                    eq.enabled = _eqEnabled.value && hasNonZero
+                }
             }
             if (isManualAdjustment) {
                 _currentPreset.value = "Custom"
             }
-            if (saveToDisk) saveEqSettings()
+            if (saveToDisk || needInit) saveEqSettings()
+            if (needInit) {
+                val sid = getAudioSessionId()
+                if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) initAudioEffects(sid)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "setBandLevel failed for band $bandIndex", e)
         }
@@ -906,49 +985,29 @@ object MusicPlayerManager {
             "Bass Boost" -> {
                 setBassBoost(750, saveToDisk = false)
                 setVirtualizer(200, saveToDisk = false)
-                if (_eqBands.value.isNotEmpty()) setBandLevel(0, 600, saveToDisk = false)
-                if (_eqBands.value.size > 1) setBandLevel(1, 400, saveToDisk = false)
+                val vals = if (_eqBands.value.size >= 10) listOf(700, 600, 450, 200, 0, 0, 0, 100, 150, 150) else listOf(600, 400, 0, 0, 0)
+                vals.forEachIndexed { idx, mb -> if (idx < _eqBands.value.size) setBandLevel(idx, mb.toShort(), saveToDisk = false) }
             }
             "Vocal Booster" -> {
                 setBassBoost(100, saveToDisk = false)
-                if (_eqBands.value.size >= 5) {
-                    setBandLevel(0, -200, saveToDisk = false)
-                    setBandLevel(1, 100, saveToDisk = false)
-                    setBandLevel(2, 600, saveToDisk = false)
-                    setBandLevel(3, 400, saveToDisk = false)
-                    setBandLevel(4, 100, saveToDisk = false)
-                }
+                val vals = if (_eqBands.value.size >= 10) listOf(-300, -200, 0, 150, 350, 550, 550, 350, 150, 50) else listOf(-200, 100, 600, 400, 100)
+                vals.forEachIndexed { idx, mb -> if (idx < _eqBands.value.size) setBandLevel(idx, mb.toShort(), saveToDisk = false) }
             }
             "Rock" -> {
                 setBassBoost(400, saveToDisk = false)
-                if (_eqBands.value.size >= 5) {
-                    setBandLevel(0, 500, saveToDisk = false)
-                    setBandLevel(1, 200, saveToDisk = false)
-                    setBandLevel(2, -100, saveToDisk = false)
-                    setBandLevel(3, 300, saveToDisk = false)
-                    setBandLevel(4, 500, saveToDisk = false)
-                }
+                val vals = if (_eqBands.value.size >= 10) listOf(500, 400, 250, 50, -150, -100, 150, 350, 450, 500) else listOf(500, 200, -100, 300, 500)
+                vals.forEachIndexed { idx, mb -> if (idx < _eqBands.value.size) setBandLevel(idx, mb.toShort(), saveToDisk = false) }
             }
             "Pop" -> {
                 setBassBoost(300, saveToDisk = false)
-                if (_eqBands.value.size >= 5) {
-                    setBandLevel(0, 200, saveToDisk = false)
-                    setBandLevel(1, 400, saveToDisk = false)
-                    setBandLevel(2, 500, saveToDisk = false)
-                    setBandLevel(3, 200, saveToDisk = false)
-                    setBandLevel(4, 100, saveToDisk = false)
-                }
+                val vals = if (_eqBands.value.size >= 10) listOf(150, 250, 350, 400, 200, -50, 150, 300, 250, 150) else listOf(200, 400, 500, 200, 100)
+                vals.forEachIndexed { idx, mb -> if (idx < _eqBands.value.size) setBandLevel(idx, mb.toShort(), saveToDisk = false) }
             }
             "Electronic" -> {
                 setBassBoost(600, saveToDisk = false)
                 setVirtualizer(400, saveToDisk = false)
-                if (_eqBands.value.size >= 5) {
-                    setBandLevel(0, 600, saveToDisk = false)
-                    setBandLevel(1, 300, saveToDisk = false)
-                    setBandLevel(2, 0, saveToDisk = false)
-                    setBandLevel(3, 300, saveToDisk = false)
-                    setBandLevel(4, 600, saveToDisk = false)
-                }
+                val vals = if (_eqBands.value.size >= 10) listOf(600, 500, 250, 0, -150, 100, 250, 400, 500, 600) else listOf(600, 300, 0, 300, 600)
+                vals.forEachIndexed { idx, mb -> if (idx < _eqBands.value.size) setBandLevel(idx, mb.toShort(), saveToDisk = false) }
             }
         }
         _currentPreset.value = presetName
@@ -1316,7 +1375,6 @@ object MusicPlayerManager {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    PrefetchManager.clearCache()
                     scope.launch(Dispatchers.Main) {
                         delay(800L) // Brief delay for DNS/routing stabilization on tower switch
                         if (isOfflinePaused && _currentSong.value != null && !_isPlaying.value) {
@@ -1327,7 +1385,7 @@ object MusicPlayerManager {
                             failedClients.clear()
                             showMessage("Connection restored — resuming playback")
                             val resumeAt = _currentPosition.value.coerceAtLeast(resumePositionMs)
-                            playSong(null, song, emptyList(), resumeAt)
+                            playSong(null, song, _queue.value, resumeAt)
                         } else {
                             triggerPrefetchForNextTrack()
                         }
@@ -1355,7 +1413,10 @@ object MusicPlayerManager {
                 if (playing) {
                     isOfflinePaused = false
                     _playbackError.value = null
-                    appContext?.let { acquireLocks(it) }
+                    appContext?.let { ctx ->
+                        acquireLocks(ctx)
+                        ensureServiceAndNotification(ctx)
+                    }
                     startTrackingProgress()
                 } else {
                     stopTrackingProgress()
@@ -1414,7 +1475,35 @@ object MusicPlayerManager {
                         currentClient?.let { YouTubeExtractor.rememberWorkingClient(it) }
                     }
                 } else if (state == Player.STATE_ENDED) {
+                    _currentSong.value?.let { endedSong ->
+                        val dur = exoPlayer?.duration?.takeIf { it > 0L } ?: (endedSong.durationSeconds * 1000L)
+                        val now = System.currentTimeMillis()
+                        val dup = (lastOutcomeSongId == endedSong.id && now - lastOutcomeTs < 2_000L)
+                        if (!dup && dur > 10_000L) {
+                            lastOutcomeSongId = endedSong.id
+                            lastOutcomeTs = now
+                            com.ytmusic.clone.data.local.TasteProfileStore.recordPlaybackOutcome(endedSong, dur, dur)
+                            activePlaySource?.let { src ->
+                                com.ytmusic.clone.data.local.TasteProfileStore.recordSourceOutcome(src, completed = true)
+                            }
+                        }
+                    }
                     onTrackEnded()
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
+                    val sleepPending = (_sleepTimerType.value == SleepTimerType.END_OF_TRACK) ||
+                        (_sleepTimerType.value == SleepTimerType.DURATION && _hasTimerExpiredWaitingForSong.value)
+                    if (sleepPending) {
+                        cancelSleepTimer()
+                        scope.launch { fadeOutAndPause() }
+                    }
                 }
             }
 
@@ -1643,7 +1732,9 @@ object MusicPlayerManager {
         val isBadHttpStatus = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
         val isStallOrTimeout = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
-            generateSequence<Throwable>(error) { it.cause }.any { it is java.io.EOFException || it is java.net.SocketTimeoutException }
+            generateSequence<Throwable>(error) { it.cause }.any {
+                it is java.io.EOFException || it is java.net.SocketTimeoutException || it is java.net.SocketException
+            }
 
         val pos = player.currentPosition.coerceAtLeast(0L)
         val resumePos = if (pos > 0L) pos else lastLoadStartMs
@@ -1654,8 +1745,9 @@ object MusicPlayerManager {
             isEofOrTimeout = isStallOrTimeout,
             hasRetriedSameClient = hasRetriedSameClient,
             failoverCount = failoverCount,
-            maxFailovers = DefaultResolverChain.instance.resolvers.size - 1,
-            playedLong = playedLong
+            maxFailovers = (DefaultResolverChain.instance.resolvers.size - 1).coerceAtLeast(1),
+            playedLong = playedLong,
+            positionMs = resumePos
         )
 
         when (decision.action) {
@@ -1729,8 +1821,7 @@ object MusicPlayerManager {
                         DefaultResolverChain.instance.resolve(
                             videoId = song.id,
                             skipFailed = true,
-                            forceFreshPlayer = true,
-                            excludedTierIds = setOf(WebSafariAuthHlsResolver.TIER_ID)
+                            forceFreshPlayer = true
                         )
                     }
 
@@ -1786,6 +1877,14 @@ object MusicPlayerManager {
         }
     }
 
+    fun startSmartRadio(context: Context, seedSong: Song) {
+        val ctx = context.applicationContext
+        appContext = ctx
+        activePlaySource = "smart_radio"
+        playSong(ctx, seedSong, listOf(seedSong))
+        setFullPlayerExpanded(true)
+    }
+
     fun playSong(song: Song, newQueue: List<Song> = emptyList()) {
         playSong(null, song, newQueue)
     }
@@ -1794,7 +1893,7 @@ object MusicPlayerManager {
         playSong(context, song, listOf(song))
         scope.launch {
             try {
-                val similar = YouTubeExtractor.fetchSimilarSongs(song.id, song.artist)
+                val similar = com.ytmusic.clone.data.network.RecommendationEngine.buildSmartRadio(song)
                 if (similar.isNotEmpty() && _currentSong.value?.id == song.id) {
                     val currentIds = setOf(song.id)
                     val clean = similar.filter { it.id !in currentIds }
@@ -1809,6 +1908,19 @@ object MusicPlayerManager {
             } catch (e: Exception) {
                 Log.w(TAG, "Song radio fetch from search failed", e)
             }
+        }
+    }
+
+    private fun ensureServiceAndNotification(ctx: Context) {
+        if (MusicPlayerService.activeSession == null || !MusicPlayerService.isNotificationVisible(ctx)) {
+            startMusicServiceForeground(ctx)
+        }
+    }
+
+    fun ensureNotificationIfPlaying(ctx: Context) {
+        val active = _isPlaying.value || _isBuffering.value || exoPlayer?.playWhenReady == true
+        if (active && _currentSong.value != null) {
+            ensureServiceAndNotification(ctx)
         }
     }
 
@@ -1854,6 +1966,25 @@ object MusicPlayerManager {
         }
         // Pause the previous track during transition WITHOUT clearing MediaItems,
         // so Media3 keeps the lockscreen notification and foreground service alive seamlessly.
+        _currentSong.value?.let { prevSong ->
+            val dur = exoPlayer?.duration?.takeIf { it > 0L } ?: (prevSong.durationSeconds * 1000L)
+            val pos = exoPlayer?.currentPosition ?: _currentPosition.value
+            val now = System.currentTimeMillis()
+            val duplicate = (lastOutcomeSongId == prevSong.id && now - lastOutcomeTs < 2_000L)
+            if (!duplicate && dur > 10_000L) {
+                lastOutcomeSongId = prevSong.id
+                lastOutcomeTs = now
+                com.ytmusic.clone.data.local.TasteProfileStore.recordPlaybackOutcome(prevSong, pos, dur)
+                activePlaySource?.let { src ->
+                    val ratio = pos.toDouble() / dur.toDouble()
+                    if (ratio >= 0.75) {
+                        com.ytmusic.clone.data.local.TasteProfileStore.recordSourceOutcome(src, completed = true)
+                    } else if (ratio < 0.65) {
+                        com.ytmusic.clone.data.local.TasteProfileStore.recordSourceOutcome(src, completed = false)
+                    }
+                }
+            }
+        }
         if (_currentSong.value?.id != song.id) {
             exoPlayer?.let { p ->
                 p.pause()
@@ -1864,6 +1995,7 @@ object MusicPlayerManager {
         resumePositionMs = 0L
         _currentPosition.value = startPositionMs
         LibraryStore.addToHistory(song)
+        com.ytmusic.clone.data.local.TasteProfileStore.recordPlayStart(song)
         _isBuffering.value = true
         saveState(positionOverride = startPositionMs)
 
@@ -2023,18 +2155,6 @@ object MusicPlayerManager {
                             )
                         }
                     }
-                    if (stream == null && targetClient != null && isNetworkAvailable(appContext)) {
-                        DefaultResolverChain.instance.clearVideoMemory(song.id)
-                        stream = withContext(Dispatchers.IO) {
-                            YouTubeExtractor.resolveAudioStream(
-                                song.id,
-                                skipClients = setOf(targetClient),
-                                keepDiagnostics = true,
-                                targetClient = null,
-                                forceFresh = true
-                            )
-                        }
-                    }
                     // Absorb brief 1-second cell-tower handoffs silently with 1 quick retry before showing error UI
                     if (stream == null && !isRetry && isNetworkAvailable(appContext)) {
                         delay(1200L)
@@ -2042,7 +2162,7 @@ object MusicPlayerManager {
                         stream = withContext(Dispatchers.IO) {
                             YouTubeExtractor.resolveAudioStream(
                                 song.id,
-                                skipClients = setOf(WebSafariAuthHlsResolver.TIER_ID),
+                                skipClients = emptySet(),
                                 keepDiagnostics = true,
                                 targetClient = targetClient,
                                 forceFresh = true
@@ -2050,14 +2170,10 @@ object MusicPlayerManager {
                         }
                     }
                     if (stream == null) {
-                        val reason = DefaultResolverChain.instance.lastFailureReason ?: ""
-                        val msg = when {
-                            !isNetworkAvailable(appContext) -> "No internet connection"
-                            reason.contains("LOGIN_REQUIRED", ignoreCase = true) && com.ytmusic.clone.data.local.ExtractorPrefs.isYoutubeCookieExpired() ->
-                                "Session expired — Re-Sign In via Settings or skip"
-                            reason.contains("LOGIN_REQUIRED", ignoreCase = true) && !com.ytmusic.clone.data.local.ExtractorPrefs.hasYoutubeCookie() ->
-                                "Login required — sign in via Settings or skip"
-                            else -> "Weak connection — stream unavailable"
+                        val msg = if (isNetworkAvailable(appContext)) {
+                            "Weak connection — stream unavailable"
+                        } else {
+                            "No internet connection"
                         }
                         enterRetryablePauseState(msg, isNetworkIssue = true)
                         return@launch
@@ -2092,8 +2208,7 @@ object MusicPlayerManager {
                     playUri.toString().contains("hls_variant") ||
                     playUri.toString().contains("hls_playlist") ||
                     currentClient == YouTubeExtractor.CLIENT_VISIONOS_HLS ||
-                    currentClient == VisionOsHlsResolver.TIER_ID ||
-                    currentClient == WebSafariAuthHlsResolver.TIER_ID
+                    currentClient == VisionOsHlsResolver.TIER_ID
 
                 if (isHls) {
                     mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -2196,9 +2311,16 @@ object MusicPlayerManager {
                 val start = if (player.mediaItemCount == 0) resumePositionMs else _currentPosition.value
                 playSong(null, song, emptyList(), start)
             }
-            player.playbackState == Player.STATE_ENDED -> { player.seekTo(0); player.play() }
+            player.playbackState == Player.STATE_ENDED -> {
+                player.seekTo(0)
+                player.play()
+                appContext?.let { ensureServiceAndNotification(it) }
+            }
             player.isPlaying -> player.pause()
-            else -> player.play()
+            else -> {
+                player.play()
+                appContext?.let { ensureServiceAndNotification(it) }
+            }
         }
     }
 
@@ -2349,7 +2471,7 @@ object MusicPlayerManager {
                     isFetchingAutoplay = true
                     _isBuffering.value = true
                     try {
-                        val similar = YouTubeExtractor.fetchSimilarSongs(current.id, current.artist)
+                        val similar = com.ytmusic.clone.data.network.RecommendationEngine.buildSmartRadio(current)
                         val currentIds = _queue.value.map { it.id }.toSet()
                         val fresh = similar.filter { it.id !in currentIds }
                         if (fresh.isNotEmpty()) {
@@ -2601,16 +2723,22 @@ object MusicPlayerManager {
 
     suspend fun fadeOutAndPause() {
         val player = exoPlayer ?: return
+        val restoreVol = baseTrackVolume.coerceIn(0.05f, 1.0f)
         try {
-            val initialVol = player.volume
+            val initialVol = player.volume.coerceIn(0.05f, 1.0f)
             for (i in 10 downTo 0) {
                 player.volume = initialVol * (i / 10f)
-                delay(250)
+                delay(200)
             }
             player.pause()
-            player.volume = initialVol
+            player.volume = restoreVol
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            player.pause()
+            player.volume = restoreVol
+            throw e
         } catch (_: Exception) {
             player.pause()
+            player.volume = restoreVol
         }
     }
 
@@ -2629,8 +2757,12 @@ object MusicPlayerManager {
                     if (_finishCurrentSong.value) {
                         _hasTimerExpiredWaitingForSong.value = true
                     } else {
-                        cancelSleepTimer()
-                        fadeOutAndPause()
+                        sleepJob = null
+                        _sleepTimerType.value = null
+                        _sleepEndsAt.value = null
+                        _sleepRemainingSeconds.value = null
+                        _hasTimerExpiredWaitingForSong.value = false
+                        scope.launch { fadeOutAndPause() }
                     }
                     break
                 } else {
@@ -2750,7 +2882,9 @@ object MusicPlayerManager {
 
                     // Automatic End-of-Track Crossfade transition (Poweramp/Spotify style)
                     val crossfadeSec = _crossfadeSeconds.value
-                    if (crossfadeSec > 0 && _repeatMode.value != RepeatMode.ONE && dur > 15_000L && player.isPlaying && !isCrossfading) {
+                    val sleepPendingEnd = (_sleepTimerType.value == SleepTimerType.END_OF_TRACK) ||
+                        (_sleepTimerType.value == SleepTimerType.DURATION && _hasTimerExpiredWaitingForSong.value)
+                    if (crossfadeSec > 0 && !sleepPendingEnd && _repeatMode.value != RepeatMode.ONE && dur > 15_000L && player.isPlaying && !isCrossfading) {
                         val remainingMs = dur - player.currentPosition
                         val currentId = _currentSong.value?.id
                         if (remainingMs <= crossfadeSec * 1000L && remainingMs > 800L && lastCrossfadedSongId != currentId) {

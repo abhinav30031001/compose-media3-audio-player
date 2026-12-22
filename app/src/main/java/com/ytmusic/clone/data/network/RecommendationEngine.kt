@@ -1,0 +1,640 @@
+package com.ytmusic.clone.data.network
+
+import com.ytmusic.clone.data.local.LibraryStore
+import com.ytmusic.clone.data.local.ScriptLanguage
+import com.ytmusic.clone.data.local.SongFeatures
+import com.ytmusic.clone.data.local.TasteProfileStore
+import com.ytmusic.clone.data.model.Song
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+
+data class SmartFeedSection(
+    val title: String,
+    val query: String,
+    val songs: List<Song>,
+    val subtitle: String = "RECOMMENDED",
+    val sourceTag: String = "personalized_shelf"
+)
+
+/**
+ * Normalized [0..1] ranking weights for the on-device recommender.
+ */
+object RankingConfig {
+    const val W_GRAPH = 0.25
+    const val W_SESSION = 0.25
+    const val W_AFFINITY = 0.20
+    const val W_BANDIT = 0.15
+    const val W_AUTHENTICITY = 0.10
+    const val W_LANGUAGE = 0.05
+    const val MMR_LAMBDA = 0.72
+}
+
+/**
+ * Multi-stage on-device music recommendation & Home feed engine:
+ * 1. Candidate generation: multi-seed /next radio (with continuation), browse charts, artist & language queries.
+ * 2. Normalized multi-task + UCB1 bandit scoring.
+ * 3. Feature-based MMR diversity (artist, script/language, duration bucket) + variant-aware dedup.
+ * 4. Personalized Home shelves + taste-aware mood chips + synchronized cache/rotation.
+ */
+object RecommendationEngine {
+
+    private const val CACHE_TTL_MS = 20L * 60L * 1000L
+
+    private data class CachedHome(
+        val key: String,
+        val timestampMs: Long,
+        val quickPicks: List<Song>,
+        val sections: List<SmartFeedSection>
+    )
+
+    @Volatile
+    private var cachedHome: CachedHome? = null
+    private val apiSemaphore = Semaphore(2)
+    private val stateLock = Any()
+    private val recentlyShownQuickPicks = LinkedHashSet<String>()
+    private var refreshCounter = 0
+
+    // Word-boundary regex prevents false positives on legitimate titles like "Reaction", "Reverb", "Trailer"
+    private val JUNK_REGEX = Regex(
+        """\b(?:1\s*hour|10\s*hours?|24/7|slowed\s*(?:\+|&|and)?\s*reverb|sped\s*up|nightcore|bass\s*boosted|8d\s*audio|karaoke|guitar\s*tutorial|piano\s*tutorial|full\s*album\s*reaction|podcast\s*episode)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val VARIANT_TAG_REGEX = Regex(
+        """\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|lyrics?|audio|hd|4k|hq|mv|visuali[sz]er|live|remix|slowed(?:\s*\+\s*reverb)?|acoustic|unplugged)[\)\]]""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val DISCOVERY_QUERIES = listOf(
+        "top hits 2026 official audio",
+        "viral music hits official audio",
+        "indie pop hits official audio",
+        "feel good pop rock hits official audio",
+        "chill r&b hits official audio",
+        "global top songs official audio"
+    )
+
+    fun buildDaylistTitle(): Pair<String, String> {
+        val bucket = TasteProfileStore.getCurrentTimeBucket()
+        val topArtist = TasteProfileStore.getTimeBucketTopArtists(bucket, 1).firstOrNull()
+            ?: TasteProfileStore.getTopArtists(1).firstOrNull()
+        val topLang = TasteProfileStore.getTopLanguages(1).firstOrNull()
+        val langTag = if (topLang != null && topLang != ScriptLanguage.LATIN) languageLabel(topLang) else null
+        val prefix = when (bucket) {
+            "MORNING" -> "Morning"
+            "AFTERNOON" -> "Afternoon"
+            "EVENING" -> "Evening"
+            else -> "Late Night"
+        }
+        val vibe = listOfNotNull(langTag, topArtist).joinToString(" · ").ifBlank { "Fresh Mix" }
+        return "$prefix Daylist" to vibe
+    }
+
+    fun clearCache() {
+        cachedHome = null
+    }
+
+    fun normalizeTitle(title: String): String {
+        return title
+            .replace(VARIANT_TAG_REGEX, "")
+            .replace(Regex("""\s*(?:ft\.?|feat\.?)\s+.*$""", RegexOption.IGNORE_CASE), "")
+            .lowercase()
+            .replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    fun dedupKey(song: Song): String {
+        val normTitle = normalizeTitle(song.title)
+        val normArtist = TasteProfileStore.normalizeArtistKey(song.artist)
+        return if (normTitle.isNotEmpty()) "$normArtist|$normTitle" else song.id
+    }
+
+    /**
+     * Normalized authenticity score in [0.0..1.0], or -1.0 if hard-filtered spam.
+     * Uses word-boundary spam detection and soft duration preference (does not penalize long classical/live works).
+     */
+    fun authenticityScore(song: Song): Double {
+        if (JUNK_REGEX.containsMatchIn(song.title)) return -1.0
+        if (song.durationSeconds in 1L..45L) return -0.5
+
+        val durationScore = when {
+            song.durationSeconds == 0L -> 0.65 // unknown duration (e.g., browse charts)
+            song.durationSeconds in 110L..420L -> 1.0
+            song.durationSeconds in 60L..109L || song.durationSeconds in 421L..900L -> 0.75
+            else -> 0.55 // > 900s: soft score, never excluded
+        }
+
+        val lower = song.title.lowercase()
+        val isStudioOfficial = song.artist.endsWith(" - Topic", ignoreCase = true) ||
+            lower.contains("official audio") ||
+            lower.contains("official music video")
+        val isVariant = lower.contains("live") || lower.contains("remix") || lower.contains("lyric")
+
+        val officialBonus = when {
+            isStudioOfficial -> 0.25
+            isVariant -> -0.10
+            else -> 0.05
+        }
+        return (durationScore * 0.75 + officialBonus).coerceIn(0.0, 1.0)
+    }
+
+    private fun featureSimilarity(a: SongFeatures, b: SongFeatures): Double {
+        var sim = 0.0
+        if (a.normalizedArtist.isNotEmpty() && a.normalizedArtist == b.normalizedArtist) sim += 0.65
+        if (a.language == b.language) sim += 0.20
+        if (a.durationBucket == b.durationBucket) sim += 0.15
+        return sim
+    }
+
+    /**
+     * Ranks candidates with normalized [0..1] multi-task scoring + UCB1 bandit,
+     * deduplicates variants (preferring official/Topic versions), and applies feature-based MMR diversity.
+     */
+    fun rankAndDiversify(
+        candidates: List<Song>,
+        seedArtist: String? = null,
+        maxPerArtist: Int = 2,
+        limit: Int = 25,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<Song> {
+        val seenIds = HashSet<String>()
+        val bestByDedupKey = LinkedHashMap<String, Pair<Song, Double>>()
+        val featuresById = HashMap<String, SongFeatures>()
+
+        val normSeed = seedArtist?.let { TasteProfileStore.normalizeArtistKey(it) }.orEmpty()
+        val intents = TasteProfileStore.getSearchIntents()
+
+        for ((idx, song) in candidates.withIndex()) {
+            if (song.id.isBlank() || !seenIds.add(song.id)) continue
+            if (TasteProfileStore.isBlockedTrack(song.id)) continue
+
+            val auth = authenticityScore(song)
+            if (auth < 0.0) continue
+
+            val feat = TasteProfileStore.extractFeatures(song)
+            featuresById[song.id] = feat
+
+            val graphNorm = ((candidates.size - idx).toDouble() / candidates.size.coerceAtLeast(1)).coerceIn(0.0, 1.0)
+            val sessionNorm = ((TasteProfileStore.getSessionArtistBoost(song.artist) + 6.0) / 11.0).coerceIn(0.0, 1.0)
+            val intentBoost = if (intents.any { q ->
+                    song.artist.contains(q, ignoreCase = true) || song.title.contains(q, ignoreCase = true)
+                }) 0.18 else 0.0
+            val affinityNorm = ((TasteProfileStore.getArtistAffinity(song.artist, nowMs) + 10.0) / 40.0).coerceIn(0.0, 1.0)
+            val banditNorm = (TasteProfileStore.getArmBanditScore(song.artist) / 1.5).coerceIn(0.0, 1.0)
+            val langNorm = ((TasteProfileStore.getLanguageAffinity(feat.language, nowMs) + 4.0) / 19.0).coerceIn(0.0, 1.0)
+            val trackModNorm = (TasteProfileStore.getTrackModifier(song.id, nowMs) / 10.0).coerceIn(-1.0, 0.3)
+            val sameAsSeedPenalty = if (normSeed.isNotEmpty() && feat.normalizedArtist == normSeed) -0.15 else 0.0
+            val transitionBoost = if (seedArtist != null) TasteProfileStore.getTransitionBoost(seedArtist, song.artist) else 0.0
+
+            val score = (
+                RankingConfig.W_GRAPH * graphNorm +
+                RankingConfig.W_SESSION * (sessionNorm + intentBoost).coerceAtMost(1.0) +
+                RankingConfig.W_AFFINITY * affinityNorm +
+                RankingConfig.W_BANDIT * banditNorm +
+                RankingConfig.W_AUTHENTICITY * auth +
+                RankingConfig.W_LANGUAGE * langNorm +
+                trackModNorm +
+                transitionBoost +
+                sameAsSeedPenalty
+            )
+
+            val dKey = dedupKey(song)
+            val existing = bestByDedupKey[dKey]
+            // Prefer higher score; on near-tie prefer official/Topic studio version
+            if (existing == null || score > existing.second + 0.05 ||
+                (kotlin.math.abs(score - existing.second) <= 0.05 && feat.isOfficialOrTopic && !(featuresById[existing.first.id]?.isOfficialOrTopic ?: false))
+            ) {
+                bestByDedupKey[dKey] = song to score
+            }
+        }
+
+        val pool = bestByDedupKey.values.toMutableList()
+        val selected = mutableListOf<Song>()
+        val artistCounts = HashMap<String, Int>()
+
+        // True feature-based Maximal Marginal Relevance (MMR)
+        while (selected.size < limit && pool.isNotEmpty()) {
+            var bestIdx = -1
+            var bestMmr = Double.NEGATIVE_INFINITY
+
+            for (i in pool.indices) {
+                val (cand, rel) = pool[i]
+                val candFeat = featuresById[cand.id] ?: TasteProfileStore.extractFeatures(cand)
+                val aKey = candFeat.normalizedArtist.ifBlank { cand.id }
+                if ((artistCounts[aKey] ?: 0) >= maxPerArtist) continue
+
+                val maxSim = if (selected.isEmpty()) 0.0 else selected.maxOf { chosen ->
+                    val chosenFeat = featuresById[chosen.id] ?: TasteProfileStore.extractFeatures(chosen)
+                    featureSimilarity(candFeat, chosenFeat)
+                }
+                val mmr = RankingConfig.MMR_LAMBDA * rel - (1.0 - RankingConfig.MMR_LAMBDA) * maxSim
+                if (mmr > bestMmr) {
+                    bestMmr = mmr
+                    bestIdx = i
+                }
+            }
+
+            if (bestIdx < 0) break
+            val chosen = pool.removeAt(bestIdx).first
+            val aKey = (featuresById[chosen.id]?.normalizedArtist ?: TasteProfileStore.normalizeArtistKey(chosen.artist)).ifBlank { chosen.id }
+            selected.add(chosen)
+            artistCounts[aKey] = (artistCounts[aKey] ?: 0) + 1
+        }
+        return selected
+    }
+
+    /**
+     * Multi-seed /next radio (with playlist continuation) + recent-play anti-loop + MMR ranking.
+     */
+    suspend fun buildSmartRadio(
+        seedSong: Song,
+        excludedIds: Set<String> = emptySet(),
+        limit: Int = 25
+    ): List<Song> = withContext(Dispatchers.IO) {
+        val primary = apiSemaphore.withPermit {
+            YouTubeExtractor.fetchSimilarSongs(seedSong.id, seedSong.artist, maxPages = 2)
+        }
+        val playlistSongs = LibraryStore.playlists.value.flatMap { it.songs }
+        val extraSeed = TasteProfileStore.getSessionAnchorSeed()?.takeIf { it.id != seedSong.id }
+            ?: TasteProfileStore.getTopSeedSongs(
+                liked = (LibraryStore.liked.value + playlistSongs).distinctBy { it.id },
+                history = LibraryStore.history.value,
+                limit = 3
+            ).firstOrNull { it.id != seedSong.id }
+
+        val secondary = if (extraSeed != null && primary.size < 20) {
+            runCatching {
+                apiSemaphore.withPermit {
+                    delay(120L)
+                    YouTubeExtractor.fetchSimilarSongs(extraSeed.id, extraSeed.artist, maxPages = 1).take(10)
+                }
+            }.getOrDefault(emptyList())
+        } else emptyList()
+
+        val recentPlayed = LibraryStore.history.value.take(6).map { it.id }.toSet()
+        val combined = (primary + secondary).filter {
+            it.id != seedSong.id && !excludedIds.contains(it.id) && !recentPlayed.contains(it.id)
+        }
+        val ranked = rankAndDiversify(
+            candidates = combined,
+            seedArtist = seedSong.artist,
+            maxPerArtist = 2,
+            limit = limit
+        )
+        if (ranked.isNotEmpty()) ranked else primary.filter { it.id != seedSong.id && !excludedIds.contains(it.id) }.take(limit)
+    }
+
+    private fun languageQueryHint(lang: ScriptLanguage): String = when (lang) {
+        ScriptLanguage.DEVANAGARI -> "hindi bollywood top songs official audio"
+        ScriptLanguage.HANGUL -> "kpop top hits official audio"
+        ScriptLanguage.KANA -> "jpop anime hits official audio"
+        ScriptLanguage.ARABIC -> "arabic pop hits official audio"
+        ScriptLanguage.TAMIL -> "tamil top hits official audio"
+        ScriptLanguage.TELUGU -> "telugu top hits official audio"
+        ScriptLanguage.BENGALI -> "bengali top songs official audio"
+        ScriptLanguage.CJK -> "mandopop cantopop hits official audio"
+        ScriptLanguage.CYRILLIC -> "russian pop hits official audio"
+        else -> "top hits 2026 official audio"
+    }
+
+    private fun languageLabel(lang: ScriptLanguage): String = when (lang) {
+        ScriptLanguage.DEVANAGARI -> "Hindi"
+        ScriptLanguage.HANGUL -> "K-Pop"
+        ScriptLanguage.KANA -> "J-Pop"
+        ScriptLanguage.ARABIC -> "Arabic"
+        ScriptLanguage.TAMIL -> "Tamil"
+        ScriptLanguage.TELUGU -> "Telugu"
+        ScriptLanguage.BENGALI -> "Bengali"
+        ScriptLanguage.CJK -> "Mandopop"
+        ScriptLanguage.CYRILLIC -> "Eastern Pop"
+        else -> "Global"
+    }
+
+    suspend fun loadPersonalizedHome(
+        selectedMood: String?,
+        forceRefresh: Boolean = false
+    ): Pair<List<Song>, List<SmartFeedSection>> = withContext(Dispatchers.IO) {
+        val timeBucket = TasteProfileStore.getCurrentTimeBucket()
+        val cacheKey = "${selectedMood ?: "__DEFAULT__"}|$timeBucket|v${TasteProfileStore.tasteVersion}"
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val c = cachedHome
+            if (c != null && c.key == cacheKey && (now - c.timestampMs) < CACHE_TTL_MS && c.quickPicks.isNotEmpty()) {
+                return@withContext c.quickPicks to c.sections
+            }
+        }
+
+        val (rotation, recentBlock) = synchronized(stateLock) {
+            val rot = if (forceRefresh) ++refreshCounter else refreshCounter
+            val block = if (forceRefresh) recentlyShownQuickPicks.toSet() else emptySet()
+            rot to block
+        }
+
+        val liked = LibraryStore.liked.value
+        val playlistSongs = LibraryStore.playlists.value.flatMap { it.songs }
+        val history = LibraryStore.history.value
+        val seedPool = TasteProfileStore.getTopSeedSongs((liked + playlistSongs).distinctBy { it.id }, history, limit = 8)
+        val topArtists = TasteProfileStore.getTopArtists(limit = 4, nowMs = now)
+        val topLangs = TasteProfileStore.getTopLanguages(limit = 2, nowMs = now)
+
+        val (quickPicks, sections) = coroutineScope {
+            val sessionAnchor = TasteProfileStore.getSessionAnchorSeed()
+            val anchorSeed = if (sessionAnchor != null && rotation % 2 == 0) {
+                sessionAnchor
+            } else if (seedPool.isNotEmpty()) {
+                seedPool[rotation % seedPool.size]
+            } else sessionAnchor
+
+            val pinnedArtists = TasteProfileStore.getColdStartArtists()
+            val dynamicDiscovery = buildList {
+                pinnedArtists.take(3).forEach { art -> add("$art official audio") }
+                TasteProfileStore.getSearchIntents().take(2).forEach { q -> add("$q official audio") }
+                topLangs.forEach { l -> add(languageQueryHint(l)) }
+                topArtists.drop(1).forEach { art -> add("$art similar artists official audio") }
+                addAll(DISCOVERY_QUERIES)
+            }.distinct()
+
+            // 1. Quick Picks (4-bucket exploration/exploitation + taste-aware mood blend)
+            val qpDeferred = async {
+                if (selectedMood != null) {
+                    val moodQuery = "${selectedMood.lowercase()} top music hits official audio"
+                    val moodPool = apiSemaphore.withPermit { YouTubeExtractor.searchSongs(moodQuery) }
+                    val personalPool = if (anchorSeed != null) {
+                        runCatching {
+                            apiSemaphore.withPermit {
+                                delay(130L)
+                                YouTubeExtractor.fetchSimilarSongs(anchorSeed.id, anchorSeed.artist, maxPages = 1).take(10)
+                            }
+                        }.getOrDefault(emptyList())
+                    } else emptyList()
+                    val combined = (moodPool + personalPool).filter { !recentBlock.contains(it.id) }
+                    val ranked = rankAndDiversify(combined, maxPerArtist = 1, limit = 16, nowMs = now)
+                    if (ranked.isNotEmpty()) ranked else rankAndDiversify(moodPool, maxPerArtist = 1, limit = 16, nowMs = now)
+                } else if (anchorSeed != null) {
+                    val discoveryQuery = dynamicDiscovery[rotation % dynamicDiscovery.size]
+                    val radioDeferred = async {
+                        runCatching {
+                            apiSemaphore.withPermit {
+                                YouTubeExtractor.fetchSimilarSongs(anchorSeed.id, anchorSeed.artist, maxPages = 1)
+                            }
+                        }.getOrDefault(emptyList())
+                    }
+                    val discoveryDeferred = async {
+                        runCatching {
+                            if (pinnedArtists.isNotEmpty()) {
+                                val sampled = List(minOf(2, pinnedArtists.size)) { i ->
+                                    pinnedArtists[(rotation + i) % pinnedArtists.size]
+                                }
+                                val pools = sampled.map { art ->
+                                    async {
+                                        apiSemaphore.withPermit {
+                                            delay(120L)
+                                            YouTubeExtractor.searchSongs(art)
+                                                .filter { TasteProfileStore.isColdStartArtist(it.artist) }
+                                                .take(6)
+                                        }
+                                    }
+                                }.map { it.await() }
+                                val interleaved = mutableListOf<Song>()
+                                val maxP = pools.maxOfOrNull { it.size } ?: 0
+                                for (idx in 0 until maxP) {
+                                    pools.forEach { pool -> pool.getOrNull(idx)?.let { interleaved.add(it) } }
+                                }
+                                if (interleaved.size >= 4) interleaved
+                                else apiSemaphore.withPermit { delay(120L); YouTubeExtractor.searchSongs(discoveryQuery) }
+                            } else {
+                                apiSemaphore.withPermit {
+                                    delay(140L)
+                                    val browse = if (rotation % 3 == 1) YouTubeExtractor.fetchBrowseCharts() else emptyList()
+                                    if (browse.size >= 8) browse else YouTubeExtractor.searchSongs(discoveryQuery)
+                                }
+                            }
+                        }.getOrDefault(emptyList())
+                    }
+
+                    val radioTracks = rankAndDiversify(
+                        candidates = radioDeferred.await().filter { !recentBlock.contains(it.id) },
+                        seedArtist = anchorSeed.artist,
+                        maxPerArtist = 1,
+                        limit = 8,
+                        nowMs = now
+                    )
+                    val discoveryTracks = rankAndDiversify(
+                        candidates = discoveryDeferred.await().filter { !recentBlock.contains(it.id) },
+                        maxPerArtist = 1,
+                        limit = 8,
+                        nowMs = now
+                    )
+                    val recentHistIds = history.take(6).map { it.id }.toSet()
+                    val libraryGems = liked
+                        .filter { !recentHistIds.contains(it.id) && !recentBlock.contains(it.id) && !TasteProfileStore.isBlockedTrack(it.id) }
+                        .shuffled()
+                        .take(3)
+
+                    val blended = mutableListOf<Song>()
+                    val maxLen = maxOf(radioTracks.size, discoveryTracks.size, libraryGems.size)
+                    for (i in 0 until maxLen) {
+                        radioTracks.getOrNull(i)?.let { blended.add(it) }
+                        discoveryTracks.getOrNull(i)?.let { blended.add(it) }
+                        if (i % 2 == 0) libraryGems.getOrNull(i / 2)?.let { blended.add(it) }
+                    }
+                    val finalQp = rankAndDiversify(blended, maxPerArtist = 1, limit = 16, nowMs = now)
+                    if (finalQp.size >= 6) {
+                        synchronized(stateLock) {
+                            if (recentlyShownQuickPicks.size > 48) recentlyShownQuickPicks.clear()
+                            finalQp.forEach { recentlyShownQuickPicks.add(it.id) }
+                        }
+                        finalQp
+                    } else {
+                        rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 16, nowMs = now)
+                    }
+                } else {
+                    val discoveryQuery = dynamicDiscovery[rotation % dynamicDiscovery.size]
+                    val fresh = rankAndDiversify(
+                        apiSemaphore.withPermit { YouTubeExtractor.searchSongs(discoveryQuery) }.filter { !recentBlock.contains(it.id) },
+                        maxPerArtist = 1,
+                        limit = 16,
+                        nowMs = now
+                    )
+                    if (fresh.isNotEmpty()) fresh else rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 16, nowMs = now)
+                }
+            }
+
+            // 2. Personalized Shelves (with stable primary order & taste-aware mood support)
+            val builtSections = mutableListOf<SmartFeedSection>()
+            if (selectedMood == null) {
+                // Rediscover (Forgotten Favorites)
+                val recentIds = history.take(6).map { it.id }.toSet()
+                val forgotten = liked.filter { !recentIds.contains(it.id) && !TasteProfileStore.isBlockedTrack(it.id) }
+                    .shuffled()
+                    .take(12)
+                if (forgotten.size >= 3) {
+                    builtSections.add(
+                        SmartFeedSection(
+                            title = "Rediscover",
+                            query = "",
+                            songs = forgotten,
+                            subtitle = "FORGOTTEN FAVORITES",
+                            sourceTag = "rediscover"
+                        )
+                    )
+                }
+
+                // Dedicated "Your Chosen Artists" shelf (strictly songs by user's picked artists)
+                val chosenArtistsTask = if (pinnedArtists.isNotEmpty()) {
+                    async {
+                        val picks = List(minOf(5, pinnedArtists.size)) { i ->
+                            pinnedArtists[(rotation + i) % pinnedArtists.size]
+                        }
+                        val perArtistPools = picks.map { art ->
+                            async {
+                                runCatching {
+                                    val primary = apiSemaphore.withPermit {
+                                        delay(110L)
+                                        YouTubeExtractor.searchSongs(art)
+                                            .filter { s -> TasteProfileStore.matchesSongArtist(s, art) }
+                                            .filter { !TasteProfileStore.isBlockedTrack(it.id) }
+                                    }
+                                    if (primary.size >= 10) {
+                                        primary
+                                    } else {
+                                        val extra = apiSemaphore.withPermit {
+                                            delay(110L)
+                                            YouTubeExtractor.searchSongs("$art top songs")
+                                                .filter { s -> TasteProfileStore.matchesSongArtist(s, art) }
+                                                .filter { !TasteProfileStore.isBlockedTrack(it.id) }
+                                        }
+                                        (primary + extra).distinctBy { it.id }
+                                    }
+                                }.getOrDefault(emptyList())
+                            }
+                        }.map { it.await() }
+
+                        val interleaved = mutableListOf<Song>()
+                        val maxLen = perArtistPools.maxOfOrNull { it.size } ?: 0
+                        for (i in 0 until maxLen) {
+                            perArtistPools.forEach { pool -> pool.getOrNull(i)?.let { interleaved.add(it) } }
+                        }
+                        val nonEmptyPools = perArtistPools.count { it.isNotEmpty() }.coerceAtLeast(1)
+                        val perArtistCap = (32 / nonEmptyPools).coerceIn(8, 20)
+                        val clean = rankAndDiversify(interleaved, maxPerArtist = perArtistCap, limit = 32, nowMs = now)
+                        if (clean.isNotEmpty()) {
+                            SmartFeedSection(
+                                title = "Your Chosen Artists",
+                                query = picks.first(),
+                                songs = clean,
+                                subtitle = "PICKED BY YOU",
+                                sourceTag = "chosen_artists"
+                            )
+                        } else null
+                    }
+                } else null
+
+                // Spotify-style Artist Mix (50% featured artist + 50% similar artists)
+                val featuredArtist = topArtists.getOrNull(rotation % topArtists.size.coerceAtLeast(1))
+                val artistTask = if (featuredArtist != null) {
+                    async {
+                        val ownRaw = apiSemaphore.withPermit { delay(130L); YouTubeExtractor.searchSongs("$featuredArtist official audio") }
+                        val simRaw = apiSemaphore.withPermit { delay(130L); YouTubeExtractor.searchSongs("$featuredArtist similar artists official audio") }
+                        val combined = mutableListOf<Song>()
+                        val maxLen = maxOf(ownRaw.size, simRaw.size)
+                        for (i in 0 until maxLen) {
+                            ownRaw.getOrNull(i)?.let { combined.add(it) }
+                            simRaw.getOrNull(i)?.let { combined.add(it) }
+                        }
+                        val clean = rankAndDiversify(combined, maxPerArtist = 3, limit = 12, nowMs = now)
+                        if (clean.isNotEmpty()) {
+                            SmartFeedSection(
+                                title = "$featuredArtist Mix",
+                                query = "$featuredArtist official audio",
+                                songs = clean,
+                                subtitle = "ARTIST MIX",
+                                sourceTag = "artist_shelf"
+                            )
+                        } else null
+                    }
+                } else null
+
+                // Language / Script Mix (auto-inferred from listening history)
+                val dominantLang = topLangs.firstOrNull { it != ScriptLanguage.LATIN }
+                val langTask = if (dominantLang != null) {
+                    async {
+                        val q = languageQueryHint(dominantLang)
+                        val raw = apiSemaphore.withPermit { delay(140L); YouTubeExtractor.searchSongs(q) }
+                        val clean = rankAndDiversify(raw, maxPerArtist = 2, limit = 12, nowMs = now)
+                        if (clean.isNotEmpty()) {
+                            SmartFeedSection(
+                                title = "${languageLabel(dominantLang)} Mix",
+                                query = q,
+                                songs = clean,
+                                subtitle = "LANGUAGE MIX",
+                                sourceTag = "language_shelf"
+                            )
+                        } else null
+                    }
+                } else null
+
+                // Time-of-Day Mix derived from the user's own listening history at this hour
+                val hourArtists = TasteProfileStore.getTimeBucketTopArtists(timeBucket, limit = 2, nowMs = now)
+                val (todTitle, todQuery, todSub) = if (hourArtists.isNotEmpty()) {
+                    val a = hourArtists.first()
+                    when (timeBucket) {
+                        "MORNING" -> Triple("Your Morning Mix", "$a morning songs official audio", "BASED ON YOUR MORNINGS")
+                        "AFTERNOON" -> Triple("Your Afternoon Flow", "$a songs official audio", "BASED ON YOUR AFTERNOONS")
+                        "EVENING" -> Triple("Your Evening Unwind", "$a chill songs official audio", "BASED ON YOUR EVENINGS")
+                        else -> Triple("Your Late Night Mix", "$a late night songs official audio", "BASED ON YOUR NIGHTS")
+                    }
+                } else {
+                    when (timeBucket) {
+                        "MORNING" -> Triple("Morning Boost", "feel good acoustic pop morning songs", "MORNING VIBE")
+                        "AFTERNOON" -> Triple("Afternoon Focus", "chill indie focus music", "DAYTIME FLOW")
+                        "EVENING" -> Triple("Evening Unwind", "chill r&b acoustic evening music", "WIND DOWN")
+                        else -> Triple("Late Night Vibes", "late night chill r&b synthwave", "AFTER HOURS")
+                    }
+                }
+                val todTask = async {
+                    val clean = rankAndDiversify(apiSemaphore.withPermit { delay(150L); YouTubeExtractor.searchSongs(todQuery) }, maxPerArtist = 2, limit = 12, nowMs = now)
+                    if (clean.isNotEmpty()) SmartFeedSection(todTitle, todQuery, clean, todSub, "time_of_day") else null
+                }
+
+                chosenArtistsTask?.await()?.let { builtSections.add(0, it) }
+                artistTask?.await()?.let { builtSections.add(it) }
+                langTask?.await()?.let { builtSections.add(it) }
+                todTask.await()?.let { builtSections.add(it) }
+            } else {
+                // Taste-aware Mood shelf: blend mood with user's top artist
+                val moodArtist = topArtists.firstOrNull()
+                if (moodArtist != null) {
+                    val q = "$moodArtist ${selectedMood.lowercase()} songs official audio"
+                    val raw = apiSemaphore.withPermit { delay(130L); YouTubeExtractor.searchSongs(q) }
+                    val clean = rankAndDiversify(raw, maxPerArtist = 3, limit = 12, nowMs = now)
+                    if (clean.isNotEmpty()) {
+                        builtSections.add(
+                            SmartFeedSection(
+                                title = "$selectedMood · $moodArtist & Similar",
+                                query = q,
+                                songs = clean,
+                                subtitle = "TASTE-AWARE MOOD",
+                                sourceTag = "mood_chip"
+                            )
+                        )
+                    }
+                }
+            }
+
+            val qp = qpDeferred.await()
+            qp to builtSections
+        }
+
+        if (quickPicks.isNotEmpty()) {
+            cachedHome = CachedHome(cacheKey, now, quickPicks, sections)
+        }
+        quickPicks to sections
+    }
+}

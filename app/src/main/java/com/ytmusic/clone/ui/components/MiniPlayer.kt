@@ -26,6 +26,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -35,6 +36,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -68,6 +71,10 @@ fun MiniPlayer(
 
     var dragX by remember { mutableStateOf(0f) }
     var busy by remember { mutableStateOf(false) }
+    var coords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val latestOnDragStart by rememberUpdatedState(onPanelDragStart)
+    val latestOnDrag by rememberUpdatedState(onPanelDrag)
+    val latestOnDragEnd by rememberUpdatedState(onPanelDragEnd)
     val scope = rememberCoroutineScope()
     val swipeThresholdPx = with(LocalDensity.current) { 64.dp.toPx() }
     val screenWidthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
@@ -79,22 +86,30 @@ fun MiniPlayer(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .onGloballyPositioned { coords = it }
             .graphicsLayer { alpha = alphaProvider() }
             .background(YtSurfaceVariant)
             .clickable { onClick() }
             .pointerInput(Unit) {
                 var axis = PanelGesture.Axis.NONE
-                var totalY = 0f
+                var lastRootY = 0f
+                var hasLastRootY = false
                 val tracker = VelocityTracker()
                 detectDragGestures(
-                    onDragStart = {
+                    onDragStart = { startOffset ->
                         axis = PanelGesture.Axis.NONE
-                        totalY = 0f
+                        val c = coords
+                        if (c != null && c.isAttached) {
+                            lastRootY = c.localToRoot(startOffset).y
+                            hasLastRootY = true
+                        } else {
+                            hasLastRootY = false
+                        }
                         tracker.resetTracking()
                     },
                     onDragEnd = {
                         if (axis == PanelGesture.Axis.VERTICAL) {
-                            onPanelDragEnd(tracker.calculateVelocity().y)
+                            latestOnDragEnd(tracker.calculateVelocity().y)
                         } else if (axis == PanelGesture.Axis.HORIZONTAL && !busy) {
                             val action = PanelGesture.decideMini(axis, dragX, 0f, swipeThresholdPx, Float.MAX_VALUE)
                             scope.launch {
@@ -104,10 +119,10 @@ fun MiniPlayer(
                                         PanelGesture.MiniPlayerAction.NEXT,
                                         PanelGesture.MiniPlayerAction.PREVIOUS -> {
                                             val dir = if (action == PanelGesture.MiniPlayerAction.NEXT) -1 else 1
-                                            animate(dragX, dir * screenWidthPx * 0.4f, animationSpec = tween(110)) { v, _ -> dragX = v }
+                                            animate(dragX, dir * screenWidthPx * 0.4f, animationSpec = tween(140)) { v, _ -> dragX = v }
                                             if (dir < 0) MusicPlayerManager.playNext() else MusicPlayerManager.playPrevious(forcePrevious = true)
                                             dragX = -dir * screenWidthPx * 0.4f
-                                            animate(dragX, 0f, animationSpec = tween(180)) { v, _ -> dragX = v }
+                                            animate(dragX, 0f, animationSpec = tween(240)) { v, _ -> dragX = v }
                                         }
                                         else -> animate(dragX, 0f, animationSpec = spring()) { v, _ -> dragX = v }
                                     }
@@ -117,25 +132,38 @@ fun MiniPlayer(
                             }
                         }
                         axis = PanelGesture.Axis.NONE
+                        hasLastRootY = false
                     },
                     onDragCancel = {
-                        if (axis == PanelGesture.Axis.VERTICAL) onPanelDragEnd(0f)
+                        if (axis == PanelGesture.Axis.VERTICAL) latestOnDragEnd(0f)
                         else scope.launch { animate(dragX, 0f, animationSpec = spring()) { v, _ -> dragX = v } }
                         axis = PanelGesture.Axis.NONE
+                        hasLastRootY = false
                     },
                     onDrag = { change, dragAmount ->
                         if (busy) return@detectDragGestures
+                        val c = coords
+                        val rootY = if (c != null && c.isAttached) c.localToRoot(change.position).y else null
+                        // v7.63: detectDragGestures reports the SAME position in onDragStart and in the first onDrag,
+                        // so a root-delta is always 0 on the first event. Use the local overshoot there
+                        // (the panel hasn't moved yet, so it is the true finger delta).
+                        val rootDy = if (axis != PanelGesture.Axis.NONE && rootY != null && hasLastRootY) rootY - lastRootY else dragAmount.y
+                        if (rootY != null) {
+                            lastRootY = rootY
+                            hasLastRootY = true
+                        }
                         if (axis == PanelGesture.Axis.NONE) {
-                            axis = PanelGesture.lockAxis(dragAmount.x, dragAmount.y)
-                            if (axis == PanelGesture.Axis.VERTICAL) onPanelDragStart()
+                            axis = PanelGesture.lockAxis(dragAmount.x, rootDy)
+                            if (axis == PanelGesture.Axis.VERTICAL) latestOnDragStart()
                         }
                         change.consume()
                         if (axis == PanelGesture.Axis.HORIZONTAL) {
                             dragX = (dragX + dragAmount.x).coerceIn(-swipeThresholdPx * 2f, swipeThresholdPx * 2f)
                         } else {
-                            totalY += dragAmount.y
-                            tracker.addPosition(change.uptimeMillis, Offset(0f, totalY))
-                            onPanelDrag(dragAmount.y)
+                            if (rootY != null) {
+                                tracker.addPosition(change.uptimeMillis, Offset(0f, rootY))
+                            }
+                            latestOnDrag(rootDy)
                         }
                     }
                 )

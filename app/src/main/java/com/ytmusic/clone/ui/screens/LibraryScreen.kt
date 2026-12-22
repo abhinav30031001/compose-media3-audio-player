@@ -483,8 +483,9 @@ fun LibraryScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
+                                val totalOfflineBytes by DownloadManager.totalDownloadedBytes.collectAsState()
                                 Text(
-                                    text = "Storage: " + DownloadManager.getFormattedTotalSize(LocalContext.current) + " • ${downloadedSongs.size} offline",
+                                    text = "Storage: " + DownloadManager.formatSize(totalOfflineBytes) + " • ${downloadedSongs.size} offline",
                                     color = YtTextPrimary,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium

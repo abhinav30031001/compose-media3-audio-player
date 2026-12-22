@@ -46,6 +46,7 @@ fun EqualizerSheet(
     val isNormEnabled by MusicPlayerManager.isNormalizationEnabledFlow.collectAsState()
     val crossfadeSec by MusicPlayerManager.crossfadeSeconds.collectAsState()
     val currentPreset by MusicPlayerManager.currentPreset.collectAsState()
+    val is10BandDsp by MusicPlayerManager.isUsingDynamicsProcessing.collectAsState()
     val haptic = LocalHapticFeedback.current
 
     val presets = remember {
@@ -100,7 +101,7 @@ fun EqualizerSheet(
                                 color = YtTextPrimary
                             )
                             Text(
-                                text = if (eqEnabled) "5-Band Studio DSP Active" else "Bypassed (Pure Original Audio)",
+                                text = if (eqEnabled) (if (is10BandDsp) "10-Band Studio DSP · 32-bit Float" else "5-Band Studio DSP Active") else "Bypassed (Pure Original Audio)",
                                 fontSize = 12.sp,
                                 color = if (eqEnabled) YtPrimaryRed else YtTextSecondary
                             )

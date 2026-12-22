@@ -31,8 +31,11 @@ object TierCircuitBreaker {
 
     private val healthMap = java.util.concurrent.ConcurrentHashMap<String, TierHealth>()
 
+    /** Monotonic millisecond clock safe on both Android and JVM unit tests. */
+    fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
+
     @Synchronized
-    fun getState(tierId: String, nowMs: Long = System.currentTimeMillis()): CircuitState {
+    fun getState(tierId: String, nowMs: Long = monotonicNowMs()): CircuitState {
         val health = healthMap[tierId] ?: return CircuitState.CLOSED
         if (health.consecutiveFailures < MAX_CONSECUTIVE_FAILURES) {
             return CircuitState.CLOSED
@@ -46,7 +49,7 @@ object TierCircuitBreaker {
     }
 
     @Synchronized
-    fun canExecute(tierId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun canExecute(tierId: String, nowMs: Long = monotonicNowMs()): Boolean {
         return when (getState(tierId, nowMs)) {
             CircuitState.CLOSED -> true
             CircuitState.HALF_OPEN -> {
@@ -72,7 +75,7 @@ object TierCircuitBreaker {
     }
 
     @Synchronized
-    fun recordFailure(tierId: String, nowMs: Long = System.currentTimeMillis()) {
+    fun recordFailure(tierId: String, nowMs: Long = monotonicNowMs()) {
         val health = healthMap.getOrPut(tierId) { TierHealth() }
         health.consecutiveFailures++
         health.lastFailureTimeMs = nowMs
@@ -107,7 +110,7 @@ object TierCircuitBreaker {
         }
         val health = healthMap.getOrPut(tierId) { TierHealth() }
         health.consecutiveFailures = MAX_CONSECUTIVE_FAILURES
-        health.lastFailureTimeMs = System.currentTimeMillis() - COOLDOWN_DURATION_MS - 1000L
+        health.lastFailureTimeMs = monotonicNowMs() - COOLDOWN_DURATION_MS - 1000L
         health.trialInProgress = false
         Log.i(TAG, "Tier $tierId manually transitioned from OPEN to HALF_OPEN")
     }
@@ -124,7 +127,7 @@ object TierCircuitBreaker {
     }
 
     @Synchronized
-    fun getRemainingCooldownMs(tierId: String, nowMs: Long = System.currentTimeMillis()): Long {
+    fun getRemainingCooldownMs(tierId: String, nowMs: Long = monotonicNowMs()): Long {
         val health = healthMap[tierId] ?: return 0L
         if (health.consecutiveFailures < MAX_CONSECUTIVE_FAILURES) return 0L
         val elapsed = nowMs - health.lastFailureTimeMs

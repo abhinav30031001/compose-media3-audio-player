@@ -156,52 +156,20 @@ object RemoteConfigFetcher {
                     message = "Invalid JSON in configuration"
                 )
 
-                val vOs = json.get("visionos")?.asString?.trim() ?: ""
-                val aVr = json.get("android_vr")?.asString?.trim() ?: ""
-                val rmx = json.get("remix")?.asString?.trim() ?: ""
-                val ts = json.get("ts")?.asLong ?: 0L
-                val sig = json.get("sig")?.asString?.trim()
+                fun JsonObject.optString(key: String): String =
+                    get(key)?.takeIf { it.isJsonPrimitive }?.asJsonPrimitive?.let { p ->
+                        if (p.isString) p.asString.trim() else ""
+                    } ?: ""
 
-                // 3. Verify digital signature
-                if (sig.isNullOrBlank()) {
-                    return@withContext ConfigResult(
-                        success = false,
-                        message = "Configuration rejected: Missing digital signature ('sig')"
-                    )
-                }
+                val vOs = json.optString("visionos")
+                val aVr = json.optString("android_vr")
+                val rmx = json.optString("remix")
+                val ts = json.get("ts")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.let {
+                    try { it.asLong } catch (_: Exception) { 0L }
+                } ?: 0L
+                val sig = json.optString("sig").takeIf { it.isNotBlank() }
 
-                val canonical = buildCanonicalPayload(vOs, aVr, rmx, ts)
-                // Problem 4 fix: accept signature valid under any embedded key
-                val validSig = EMBEDDED_PUBLIC_KEYS_BASE64.any { key ->
-                    verifySignature(canonical, sig, key)
-                }
-                if (!validSig) {
-                    return@withContext ConfigResult(
-                        success = false,
-                        message = "Configuration rejected: Invalid Ed25519 digital signature"
-                    )
-                }
-
-                // Problem 3 fix: Upper bound and non-positive check on timestamp
-                val nowSec = System.currentTimeMillis() / 1000L
-                val maxAllowedTs = nowSec + (30L * 24L * 60L * 60L) // max 30 days in future
-                if (ts <= 0L || ts > maxAllowedTs) {
-                    return@withContext ConfigResult(
-                        success = false,
-                        message = "Configuration rejected: Invalid timestamp ($ts)"
-                    )
-                }
-
-                // 4. Anti-rollback check: timestamp must be newer than last applied
-                val lastTs = ExtractorPrefs.getLastConfigTs()
-                if (ts <= lastTs) {
-                    return@withContext ConfigResult(
-                        success = false,
-                        message = "Configuration rejected: Timestamp ($ts) <= last applied ($lastTs)"
-                    )
-                }
-
-                // 5. Sanity bounds check on version components
+                // 3. Validate version format before building canonical payload / verifying signature
                 if (vOs.isNotEmpty() && !isValidVersion(vOs)) {
                     return@withContext ConfigResult(
                         success = false,
@@ -221,6 +189,45 @@ object RemoteConfigFetcher {
                     )
                 }
 
+                // 4. Verify digital signature
+                if (sig.isNullOrBlank()) {
+                    return@withContext ConfigResult(
+                        success = false,
+                        message = "Configuration rejected: Missing digital signature ('sig')"
+                    )
+                }
+
+                val canonical = buildCanonicalPayload(vOs, aVr, rmx, ts)
+                // Accept signature valid under any embedded key
+                val validSig = EMBEDDED_PUBLIC_KEYS_BASE64.any { key ->
+                    verifySignature(canonical, sig, key)
+                }
+                if (!validSig) {
+                    return@withContext ConfigResult(
+                        success = false,
+                        message = "Configuration rejected: Invalid Ed25519 digital signature"
+                    )
+                }
+
+                // 5. Upper bound and non-positive check on timestamp
+                val nowSec = System.currentTimeMillis() / 1000L
+                val maxAllowedTs = nowSec + (30L * 24L * 60L * 60L) // max 30 days in future
+                if (ts <= 0L || ts > maxAllowedTs) {
+                    return@withContext ConfigResult(
+                        success = false,
+                        message = "Configuration rejected: Invalid timestamp ($ts)"
+                    )
+                }
+
+                // 6. Anti-rollback check: timestamp must be newer than last applied
+                val lastTs = ExtractorPrefs.getLastConfigTs()
+                if (ts <= lastTs) {
+                    return@withContext ConfigResult(
+                        success = false,
+                        message = "Configuration rejected: Timestamp ($ts) <= last applied ($lastTs)"
+                    )
+                }
+
                 val currentVos = ExtractorPrefs.getVisionOsVersion()
                 val currentAvr = ExtractorPrefs.getAndroidVrVersion()
                 val currentRmx = ExtractorPrefs.getRemixVersion()
@@ -234,6 +241,7 @@ object RemoteConfigFetcher {
 
                 VisionOsPlayerClient.invalidateCache()
                 AndroidVrPlayerClient.invalidateCache()
+                com.ytmusic.clone.player.PrefetchManager.clearCache()
 
                 DiagnosticLogger.log("config", "APPLIED", "Remote config applied (ts=$ts)")
 

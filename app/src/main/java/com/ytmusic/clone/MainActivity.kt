@@ -19,6 +19,7 @@ import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
@@ -30,17 +31,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.ytmusic.clone.ui.components.PanelGesture
+import com.ytmusic.clone.ui.components.PanelMotion
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.core.content.ContextCompat
-import com.ytmusic.clone.data.local.InstallAccessGate
-import com.ytmusic.clone.ui.components.InstallLockScreen
+import com.ytmusic.clone.data.network.AppUpdater
 import com.ytmusic.clone.player.MusicPlayerManager
 import com.ytmusic.clone.player.MusicPlayerService
 import com.ytmusic.clone.ui.components.FullPlayerSheet
@@ -82,24 +84,11 @@ class MainActivity : ComponentActivity() {
             // Ignore if OEM modifies TaskDescription
         }
 
-        val initiallyUnlocked = InstallAccessGate.isUnlocked(this)
-        if (initiallyUnlocked) {
-            initializeUnlockedSession(intent)
-        }
+        initializeUnlockedSession(intent)
 
         setContent {
             YTMusicTheme {
-                var isUnlocked by remember { mutableStateOf(initiallyUnlocked) }
-                if (isUnlocked) {
-                    MainApp()
-                } else {
-                    InstallLockScreen(
-                        onUnlocked = {
-                            initializeUnlockedSession(intent)
-                            isUnlocked = true
-                        }
-                    )
-                }
+                MainApp()
             }
         }
     }
@@ -144,6 +133,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         MusicPlayerManager.setVideoSurfaceActive(true)
+        MusicPlayerManager.ensureNotificationIfPlaying(this)
     }
 
     override fun onStop() {
@@ -157,6 +147,12 @@ enum class NavigationItem(val label: String, val icon: ImageVector) {
     HOME("Home", Icons.Default.Home),
     SEARCH("Search", Icons.Default.Search),
     LIBRARY("Library", Icons.Default.LibraryMusic)
+}
+
+/** v7.64: eased 0..1 curve so cross-fades start and end gently instead of linearly. */
+private fun smoothStep(t: Float): Float {
+    val x = t.coerceIn(0f, 1f)
+    return x * x * (3f - 2f * x)
 }
 
 @Composable
@@ -187,11 +183,20 @@ fun MainApp() {
         settleTarget = target
         settleJob = scope.launch {
             MusicPlayerManager.setFullPlayerExpanded(open)
+            if (open && expansion <= 0f) {
+                // Mount the heavy full player first and let its first composition finish, so it can't
+                // eat the first frames of the animation (the clock would then skip ahead = a visible jerk).
+                expansion = 0.0005f
+                withFrameNanos { }
+                withFrameNanos { }
+            }
+            val from = expansion
+            val v0 = -velocityPxPerSec / travelPx()
+            val toward = if (target > from) v0 else -v0
             animate(
-                initialValue = expansion,
+                initialValue = from,
                 targetValue = target,
-                initialVelocity = -velocityPxPerSec / travelPx(),
-                animationSpec = spring(dampingRatio = 0.88f, stiffness = 420f)
+                animationSpec = PanelMotion.spec(kotlin.math.abs(target - from), toward)
             ) { v, _ -> expansion = v.coerceIn(0f, 1f) }
         }
     }
@@ -202,16 +207,37 @@ fun MainApp() {
         if (settleTarget != target) settle(open)
     }
 
-    val onPanelDragStart: () -> Unit = { settleJob?.cancel() }
+    var isDraggingPanel by remember { mutableStateOf(false) }
+    val onPanelDragStart: () -> Unit = {
+        isDraggingPanel = true
+        settleJob?.cancel()
+    }
     val onPanelDrag: (Float) -> Unit = { dy ->
         expansion = (expansion - dy / travelPx()).coerceIn(0f, 1f)
     }
     val onPanelDragEnd: (Float) -> Unit = { vy ->
+        isDraggingPanel = false
         settle(PanelGesture.settleExpanded(expansion, vy, flingVelocity = with(density) { 600.dp.toPx() }), vy)
     }
 
     val context = androidx.compose.ui.platform.LocalContext.current
     var lastBackPressTime by remember { mutableLongStateOf(0L) }
+
+    var pendingUpdate by remember { mutableStateOf<AppUpdater.UpdateInfo?>(null) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var updateProgress by remember { mutableIntStateOf(0) }
+    var updateError by remember { mutableStateOf<String?>(null) }
+
+    // Quiet background update check once per app launch; ignores errors/offline
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            AppUpdater.cleanupOldUpdates(context)
+        }
+        val result = AppUpdater.checkForUpdate(context)
+        if (result is AppUpdater.CheckResult.Available) {
+            pendingUpdate = result.info
+        }
+    }
 
     // Official hierarchical back navigation:
     // 1. If player is open -> collapse player to MiniPlayer
@@ -270,25 +296,32 @@ fun MainApp() {
 
         // 2. The Unified Player Sheet
         if (hasSong) {
-            val travelDistance = travelPx()
-            val cornerRadius = ((1f - expansion) * 16).dp
+            // v7.66: these are derived so MainApp does NOT recompose on every animation frame
+            // (that was re-running the whole player UI per frame = the jitter near the ends).
+            val fullMounted by remember { derivedStateOf { expansion > 0f } }
+            val miniMounted by remember { derivedStateOf { isDraggingPanel || expansion < 1f } }
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        translationY = (1f - expansion) * travelDistance
+                        translationY = (1f - expansion) * travelPx()
+                        val r = (1f - expansion) * 16.dp.toPx()
+                        shape = RoundedCornerShape(
+                            topStart = CornerSize(r), topEnd = CornerSize(r),
+                            bottomEnd = CornerSize(0f), bottomStart = CornerSize(0f)
+                        )
+                        clip = true
                     }
-                    .clip(RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius))
                     .background(YtBackground) // 100% OPAQUE - NO BLACK DIM SCRIM, NO TRANSLUCENT GHOSTING
             ) {
-                // FULL PLAYER CONTENT (fades in as expansion increases from 0.12 to 1)
-                if (expansion > 0.05f) {
+                // FULL PLAYER CONTENT (fades in smoothly as expansion increases)
+                if (fullMounted) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                alpha = ((expansion - 0.12f) / 0.88f).coerceIn(0f, 1f)
+                                alpha = smoothStep((expansion - 0.04f) / 0.26f)
                             }
                     ) {
                         FullPlayerSheet(
@@ -300,14 +333,15 @@ fun MainApp() {
                     }
                 }
 
-                // MINI PLAYER CONTENT (fades out as expansion increases from 0 to 0.3)
-                if (expansion < 0.35f) {
+                // MINI PLAYER CONTENT: stays mounted for the entire drag gesture so slow drags
+                // never dispose pointerInput; only unmounts once settled at full expansion.
+                if (miniMounted) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .onSizeChanged { miniPlayerHeightPx = it.height.toFloat() }
                             .graphicsLayer {
-                                alpha = (1f - expansion / 0.25f).coerceIn(0f, 1f)
+                                alpha = 1f - smoothStep((expansion - 0.04f) / 0.26f)
                             }
                     ) {
                         MiniPlayer(
@@ -381,6 +415,105 @@ fun MainApp() {
             }
         }
 
-
+        pendingUpdate?.let { info ->
+            AlertDialog(
+                onDismissRequest = {
+                    if (!isDownloadingUpdate) {
+                        pendingUpdate = null
+                        updateError = null
+                    }
+                },
+                containerColor = YtSurface,
+                titleContentColor = YtTextPrimary,
+                textContentColor = YtTextSecondary,
+                title = {
+                    Text(
+                        text = "Update available",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Version ${info.tagName} is ready to install.",
+                            color = YtTextPrimary,
+                            fontSize = 14.sp
+                        )
+                        if (info.releaseNotes.isNotBlank()) {
+                            Text(
+                                text = info.releaseNotes.take(400),
+                                color = YtTextSecondary,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp
+                            )
+                        }
+                        if (isDownloadingUpdate) {
+                            LinearProgressIndicator(
+                                progress = { (updateProgress / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = YtPrimaryRed,
+                                trackColor = YtSurfaceVariant
+                            )
+                            Text(
+                                text = if (updateProgress < 100) "Downloading & verifying… $updateProgress%" else "Verified! Opening installer…",
+                                fontSize = 11.sp,
+                                color = YtTextSecondary
+                            )
+                        }
+                        updateError?.let { err ->
+                            Text(text = err, fontSize = 12.sp, color = Color(0xFFFF5252))
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !isDownloadingUpdate,
+                        onClick = {
+                            isDownloadingUpdate = true
+                            updateError = null
+                            updateProgress = 0
+                            scope.launch {
+                                val res = AppUpdater.downloadAndVerify(context, info) { pct ->
+                                    updateProgress = pct
+                                }
+                                isDownloadingUpdate = false
+                                res.onSuccess { apkFile ->
+                                    when (val install = AppUpdater.launchInstall(context, apkFile)) {
+                                        is AppUpdater.InstallResult.Launched -> pendingUpdate = null
+                                        is AppUpdater.InstallResult.PermissionSettingsOpened -> {
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "Allow installs from this app, then tap Update again.",
+                                                android.widget.Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                        is AppUpdater.InstallResult.Error -> updateError = install.message
+                                    }
+                                }.onFailure { err ->
+                                    updateError = err.message ?: "Update failed"
+                                }
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = if (isDownloadingUpdate) "Downloading…" else "Update",
+                            color = YtPrimaryRed,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !isDownloadingUpdate,
+                        onClick = {
+                            pendingUpdate = null
+                            updateError = null
+                        }
+                    ) {
+                        Text("Later", color = YtTextPrimary)
+                    }
+                }
+            )
+        }
     }
 }

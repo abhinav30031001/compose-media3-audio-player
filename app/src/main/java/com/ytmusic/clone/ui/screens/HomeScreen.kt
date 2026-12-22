@@ -6,6 +6,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -14,8 +17,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
@@ -44,7 +51,8 @@ data class HomeFeedSection(
     val title: String,
     val query: String,
     val songs: List<Song>,
-    val categoryTag: String? = null
+    val categoryTag: String? = null,
+    val sourceTag: String = "catalog_shelf"
 )
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -73,7 +81,14 @@ fun HomeScreen(
     }
 
     var selectedMood by remember { mutableStateOf<String?>(null) }
+    var showTuneTasteDialog by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!com.ytmusic.clone.data.local.TasteProfileStore.hasCompletedTasteOnboarding()) {
+            showTuneTasteDialog = true
+        }
+    }
     var refreshTrigger by remember { mutableIntStateOf(0) }
+    var chosenArtistFilter by remember(refreshTrigger) { mutableStateOf<String?>(null) }
     var isRefreshing by remember { mutableStateOf(false) }
 
     // Curated fallback tracks for instant offline/cold start play
@@ -150,35 +165,42 @@ fun HomeScreen(
     }
 
     var loadedSections by remember { mutableStateOf<List<HomeFeedSection>>(emptyList()) }
+    var catalogOffset by remember { mutableIntStateOf(2) }
     var isLoadingMore by remember { mutableStateOf(false) }
 
-    // Live Feed Fetcher: triggers on launch, on manual refresh, or on mood filter change
+    // Smart Personalized Feed Fetcher: triggers on launch, on manual refresh, or on mood filter change
     LaunchedEffect(selectedMood, refreshTrigger) {
         isRefreshing = true
-        val quickPicksQuery = if (selectedMood != null) {
-            "${selectedMood!!.lowercase()} top music hits"
-        } else {
-            "top hits 2026"
+        catalogOffset = 2
+        if (refreshTrigger > 0) {
+            com.ytmusic.clone.data.network.RecommendationEngine.clearCache()
         }
-
         try {
             coroutineScope {
-                val qpDeferred = async { YouTubeExtractor.searchSongs(quickPicksQuery) }
-                val initialCatalog = moodSectionCatalog.take(2)
-                val sectionsDeferred = initialCatalog.map { item ->
-                    async {
-                        val songs = YouTubeExtractor.searchSongs(item.second)
-                        if (songs.isNotEmpty()) HomeFeedSection(item.first, item.second, songs, item.third) else null
-                    }
-                }
-
-                val qpResult = qpDeferred.await()
+                val (qpResult, smartSections) = com.ytmusic.clone.data.network.RecommendationEngine.loadPersonalizedHome(
+                    selectedMood = selectedMood,
+                    forceRefresh = refreshTrigger > 0
+                )
                 if (qpResult.isNotEmpty()) {
                     quickPicks = qpResult
+                    com.ytmusic.clone.data.local.TasteProfileStore.recordImpressions("quick_picks", qpResult.size)
                 }
 
-                val secResults = sectionsDeferred.mapNotNull { it.await() }
-                loadedSections = secResults
+                val mappedSmart = smartSections.map { HomeFeedSection(it.title, it.query, it.songs, it.subtitle, it.sourceTag) }
+                mappedSmart.forEach { com.ytmusic.clone.data.local.TasteProfileStore.recordImpressions(it.sourceTag, it.songs.size) }
+                val secResults = if (mappedSmart.size < 2) {
+                    val item = moodSectionCatalog.firstOrNull()
+                    catalogOffset = if (item != null) 1 else 0
+                    if (item != null) {
+                        val raw = YouTubeExtractor.searchSongs(item.second)
+                        val songs = com.ytmusic.clone.data.network.RecommendationEngine.rankAndDiversify(raw, maxPerArtist = 2, limit = 14)
+                        if (songs.isNotEmpty()) listOf(HomeFeedSection(item.first, item.second, songs, item.third)) else emptyList()
+                    } else emptyList()
+                } else {
+                    catalogOffset = 0
+                    emptyList()
+                }
+                loadedSections = (mappedSmart + secResults).distinctBy { it.title }
             }
         } catch (_: Exception) {
         } finally {
@@ -186,30 +208,29 @@ fun HomeScreen(
         }
     }
 
-    // Continuous scroll detection: triggers loading more sections when scrolling near bottom
+    // Continuous scroll detection: loads 2 more sections at a time without skipping or stalling
     val shouldLoadMore by remember {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
             val total = layoutInfo.totalItemsCount
             val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 0 && lastVisible >= total - 2 && loadedSections.size < moodSectionCatalog.size && !isLoadingMore && !isRefreshing
+            total > 0 && lastVisible >= total - 2 && catalogOffset < moodSectionCatalog.size && !isLoadingMore && !isRefreshing
         }
     }
 
     LaunchedEffect(shouldLoadMore) {
-        if (shouldLoadMore && loadedSections.size < moodSectionCatalog.size && !isLoadingMore && !isRefreshing) {
+        if (shouldLoadMore && catalogOffset < moodSectionCatalog.size && !isLoadingMore && !isRefreshing) {
             isLoadingMore = true
-            val nextIndex = loadedSections.size
-            val nextCatalogItem = moodSectionCatalog[nextIndex]
+            val item = moodSectionCatalog.getOrNull(catalogOffset)
+            catalogOffset += 1
             try {
-                val songs = YouTubeExtractor.searchSongs(nextCatalogItem.second)
-                if (songs.isNotEmpty()) {
-                    loadedSections = loadedSections + HomeFeedSection(
-                        nextCatalogItem.first,
-                        nextCatalogItem.second,
-                        songs,
-                        nextCatalogItem.third
-                    )
+                if (item != null) {
+                    kotlinx.coroutines.delay(350L)
+                    val raw = YouTubeExtractor.searchSongs(item.second)
+                    val songs = com.ytmusic.clone.data.network.RecommendationEngine.rankAndDiversify(raw, maxPerArtist = 2, limit = 14)
+                    if (songs.isNotEmpty()) {
+                        loadedSections = (loadedSections + HomeFeedSection(item.first, item.second, songs, item.third)).distinctBy { it.title }
+                    }
                 }
             } catch (_: Exception) {
             } finally {
@@ -333,6 +354,98 @@ fun HomeScreen(
                         )
                     }
                 }
+                Box(
+                    modifier = Modifier
+                        .padding(end = 8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(YtChipBackground)
+                        .border(1.dp, YtPrimaryRed.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                        .clickable { showTuneTasteDialog = true }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = "Tune Taste",
+                        color = YtTextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        // Live Daylist Hero Card (updates dynamically with hour + learned vibe)
+        if (selectedMood == null && quickPicks.isNotEmpty()) {
+            item(key = "daylist_hero") {
+                val (dayTitle, dayVibe) = remember(refreshTrigger, quickPicks) {
+                    com.ytmusic.clone.data.network.RecommendationEngine.buildDaylistTitle()
+                }
+                val daylistSongs = remember(quickPicks, loadedSections) {
+                    val tod = loadedSections.firstOrNull { it.sourceTag == "time_of_day" }?.songs.orEmpty()
+                    (tod + quickPicks).distinctBy { it.id }.take(15)
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            androidx.compose.ui.graphics.Brush.linearGradient(
+                                colors = listOf(Color(0xFF3E1824), Color(0xFF1E2235), Color(0xFF141414))
+                            )
+                        )
+                        .clickable {
+                            if (daylistSongs.isNotEmpty()) {
+                                com.ytmusic.clone.data.local.TasteProfileStore.recordTap("daylist")
+                                MusicPlayerManager.setActivePlaySource("daylist")
+                                MusicPlayerManager.playSong(context, daylistSongs.first(), daylistSongs)
+                                MusicPlayerManager.setFullPlayerExpanded(true)
+                            }
+                        }
+                        .padding(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "YOUR LIVE DAYLIST",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = YtPrimaryRed,
+                                letterSpacing = 0.8.sp
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = dayTitle,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "$dayVibe · ${daylistSongs.size} tracks",
+                                fontSize = 12.sp,
+                                color = Color.White.copy(alpha = 0.78f),
+                                maxLines = 1
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(YtPrimaryRed),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = "Play Daylist",
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -377,6 +490,8 @@ fun HomeScreen(
                 Button(
                     onClick = {
                         if (quickPicks.isNotEmpty()) {
+                            com.ytmusic.clone.data.local.TasteProfileStore.recordTap("quick_picks")
+                            MusicPlayerManager.setActivePlaySource("quick_picks")
                             MusicPlayerManager.playSong(context, quickPicks.first(), quickPicks)
                             MusicPlayerManager.setFullPlayerExpanded(true)
                         }
@@ -424,6 +539,8 @@ fun HomeScreen(
                                 SongListItem(
                                     song = song,
                                     onClick = {
+                                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap("quick_picks")
+                                        MusicPlayerManager.setActivePlaySource("quick_picks")
                                         MusicPlayerManager.playSong(context, song, quickPicks)
                                         MusicPlayerManager.setFullPlayerExpanded(true)
                                     },
@@ -501,22 +618,79 @@ fun HomeScreen(
 
         // Dynamically loaded infinite-scroll sections
         loadedSections.forEach { section ->
+            val isChosenSection = section.sourceTag == "chosen_artists"
+            val sectionDisplaySongs = if (isChosenSection && chosenArtistFilter != null) {
+                section.songs.filter { s ->
+                    com.ytmusic.clone.data.local.TasteProfileStore.matchesSongArtist(s, chosenArtistFilter!!)
+                }.ifEmpty { section.songs }
+            } else {
+                section.songs
+            }
+
             item(key = section.title) {
                 SectionHeader(
                     title = section.title,
                     categoryTag = section.categoryTag,
                     onPlayAll = {
-                        if (section.songs.isNotEmpty()) {
-                            MusicPlayerManager.playSong(context, section.songs.first(), section.songs)
+                        if (sectionDisplaySongs.isNotEmpty()) {
+                            com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag)
+                            MusicPlayerManager.setActivePlaySource(section.sourceTag)
+                            MusicPlayerManager.playSong(context, sectionDisplaySongs.first(), sectionDisplaySongs)
                             MusicPlayerManager.setFullPlayerExpanded(true)
                         }
                     }
                 )
             }
             item(key = "${section.title}_row") {
-                SongRow(section.songs) { song ->
-                    MusicPlayerManager.playSong(context, song, section.songs)
-                    MusicPlayerManager.setFullPlayerExpanded(true)
+                if (isChosenSection) {
+                    val pickedArtists = remember(section.songs, refreshTrigger) {
+                        com.ytmusic.clone.data.local.TasteProfileStore.getColdStartArtists().filter { art ->
+                            section.songs.any { s -> com.ytmusic.clone.data.local.TasteProfileStore.matchesSongArtist(s, art) }
+                        }
+                    }
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (pickedArtists.size > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val pills = listOf<String?>(null) + pickedArtists
+                                pills.forEach { artistName ->
+                                    val selected = chosenArtistFilter == artistName
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(if (selected) YtPrimaryRed else YtChipBackground)
+                                            .clickable { chosenArtistFilter = artistName }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = artistName ?: "All",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        SongRow(sectionDisplaySongs) { song ->
+                            com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag)
+                            MusicPlayerManager.setActivePlaySource(section.sourceTag)
+                            MusicPlayerManager.playSong(context, song, sectionDisplaySongs)
+                            MusicPlayerManager.setFullPlayerExpanded(true)
+                        }
+                    }
+                } else {
+                    SongRow(section.songs) { song ->
+                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag)
+                        MusicPlayerManager.setActivePlaySource(section.sourceTag)
+                        MusicPlayerManager.playSong(context, song, section.songs)
+                        MusicPlayerManager.setFullPlayerExpanded(true)
+                    }
                 }
             }
         }
@@ -538,6 +712,266 @@ fun HomeScreen(
                 }
             }
         }
+    }
+
+    if (showTuneTasteDialog) {
+        val langChoices = remember {
+            listOf(
+                com.ytmusic.clone.data.local.ScriptLanguage.LATIN to "English / Global",
+                com.ytmusic.clone.data.local.ScriptLanguage.DEVANAGARI to "Hindi / Punjabi",
+                com.ytmusic.clone.data.local.ScriptLanguage.HANGUL to "K-Pop",
+                com.ytmusic.clone.data.local.ScriptLanguage.KANA to "J-Pop",
+                com.ytmusic.clone.data.local.ScriptLanguage.TAMIL to "Tamil",
+                com.ytmusic.clone.data.local.ScriptLanguage.TELUGU to "Telugu",
+                com.ytmusic.clone.data.local.ScriptLanguage.BENGALI to "Bengali",
+                com.ytmusic.clone.data.local.ScriptLanguage.ARABIC to "Arabic"
+            )
+        }
+        var selectedLangs by remember {
+            mutableStateOf(com.ytmusic.clone.data.local.TasteProfileStore.getColdStartLanguages().toSet())
+        }
+        var selectedArtists by remember {
+            mutableStateOf(com.ytmusic.clone.data.local.TasteProfileStore.getColdStartArtists().toSet())
+        }
+        var customArtistInput by remember { mutableStateOf("") }
+        var remoteArtistSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
+        val activeArtistQuery = customArtistInput.substringAfterLast(",").trim()
+        LaunchedEffect(activeArtistQuery) {
+            if (activeArtistQuery.length < 2) {
+                remoteArtistSuggestions = emptyList()
+            } else {
+                kotlinx.coroutines.delay(200)
+                remoteArtistSuggestions = YouTubeExtractor.getArtistSuggestions(activeArtistQuery)
+            }
+        }
+
+        val suggestedArtists = remember(selectedLangs, liked, history) {
+            val fromTaste = com.ytmusic.clone.data.local.TasteProfileStore.getTopArtists(8)
+            val fromLibrary = (liked + history)
+                .map { com.ytmusic.clone.data.local.TasteProfileStore.primaryArtist(it.artist) }
+                .filter { it.isNotBlank() && !it.equals("Unknown Artist", ignoreCase = true) }
+                .distinct()
+                .take(8)
+            val curatedByLang = buildList {
+                if (selectedLangs.contains(com.ytmusic.clone.data.local.ScriptLanguage.DEVANAGARI) || selectedLangs.isEmpty()) {
+                    addAll(listOf("Arijit Singh", "Diljit Dosanjh", "AP Dhillon", "Karan Aujla", "Sidhu Moose Wala", "Shreya Ghoshal", "Pritam"))
+                }
+                if (selectedLangs.contains(com.ytmusic.clone.data.local.ScriptLanguage.LATIN) || selectedLangs.isEmpty()) {
+                    addAll(listOf("The Weeknd", "Taylor Swift", "Drake", "Imagine Dragons", "Coldplay", "Ed Sheeran", "Dua Lipa", "Billie Eilish"))
+                }
+                if (selectedLangs.contains(com.ytmusic.clone.data.local.ScriptLanguage.HANGUL)) {
+                    addAll(listOf("BTS", "BLACKPINK", "NewJeans", "Stray Kids", "Jungkook"))
+                }
+                if (selectedLangs.contains(com.ytmusic.clone.data.local.ScriptLanguage.KANA)) {
+                    addAll(listOf("YOASOBI", "Kenshi Yonezu", "Fujii Kaze", "Ado"))
+                }
+                if (selectedLangs.contains(com.ytmusic.clone.data.local.ScriptLanguage.TAMIL)) {
+                    addAll(listOf("Anirudh Ravichander", "A.R. Rahman", "Yuvan Shankar Raja"))
+                }
+                if (selectedLangs.contains(com.ytmusic.clone.data.local.ScriptLanguage.TELUGU)) {
+                    addAll(listOf("Sid Sriram", "Thaman S", "Devi Sri Prasad"))
+                }
+                if (selectedLangs.contains(com.ytmusic.clone.data.local.ScriptLanguage.BENGALI)) {
+                    addAll(listOf("Anupam Roy", "Arijit Singh", "Fossils"))
+                }
+                if (selectedLangs.contains(com.ytmusic.clone.data.local.ScriptLanguage.ARABIC)) {
+                    addAll(listOf("Amr Diab", "Saad Lamjarred", "Nancy Ajram"))
+                }
+            }
+            (selectedArtists.toList() + fromTaste + fromLibrary + curatedByLang)
+                .distinctBy { it.lowercase() }
+                .take(24)
+        }
+
+        AlertDialog(
+            onDismissRequest = {
+                com.ytmusic.clone.data.local.TasteProfileStore.markTasteOnboardingCompleted()
+                showTuneTasteDialog = false
+            },
+            containerColor = YtSurface,
+            title = { Text("Tune Your Taste", color = YtTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("1. Languages", color = YtTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        langChoices.forEach { (lang, label) ->
+                            val on = selectedLangs.contains(lang)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (on) YtPrimaryRed else YtChipBackground)
+                                    .clickable {
+                                        selectedLangs = if (on) selectedLangs - lang else selectedLangs + lang
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+
+                    Text("2. Tap your favorite artists (${selectedArtists.size} selected)", color = YtTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val displayArtists = (suggestedArtists + selectedArtists.filter { s ->
+                            suggestedArtists.none { it.equals(s, ignoreCase = true) }
+                        }).distinctBy { it.lowercase() }
+                        displayArtists.forEach { artist ->
+                            val isOn = selectedArtists.any { it.equals(artist, ignoreCase = true) }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (isOn) YtPrimaryRed else YtChipBackground)
+                                    .clickable {
+                                        selectedArtists = if (isOn) {
+                                            selectedArtists.filterNot { it.equals(artist, ignoreCase = true) }.toSet()
+                                        } else {
+                                            selectedArtists + artist
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = if (isOn) "✓ $artist" else artist,
+                                    color = Color.White,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (isOn) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+
+                    val commitTypedArtist: (String) -> Unit = { artistToAdd ->
+                        val clean = artistToAdd.trim()
+                        if (clean.isNotEmpty() && selectedArtists.none { it.equals(clean, ignoreCase = true) }) {
+                            selectedArtists = selectedArtists + clean
+                        }
+                        val prefix = if (customArtistInput.contains(",")) {
+                            customArtistInput.substringBeforeLast(",").trim()
+                        } else {
+                            ""
+                        }
+                        customArtistInput = if (prefix.isNotEmpty()) "$prefix, " else ""
+                    }
+
+                    val typedArtistSuggestions = remember(activeArtistQuery, remoteArtistSuggestions, selectedArtists, suggestedArtists) {
+                        if (activeArtistQuery.isEmpty()) {
+                            emptyList()
+                        } else {
+                            val localPool = (
+                                suggestedArtists +
+                                    com.ytmusic.clone.data.local.TasteProfileStore.getTopArtists(25) +
+                                    (liked + history).map { com.ytmusic.clone.data.local.TasteProfileStore.primaryArtist(it.artist) } +
+                                    listOf(
+                                        "Arijit Singh", "Diljit Dosanjh", "AP Dhillon", "Karan Aujla", "Sidhu Moose Wala",
+                                        "Shreya Ghoshal", "Pritam", "Atif Aslam", "Neha Kakkar", "Badshah", "Honey Singh",
+                                        "Guru Randhawa", "B Praak", "Jubin Nautiyal", "KK", "Sonu Nigam", "A.R. Rahman",
+                                        "Anirudh Ravichander", "Sid Sriram", "Shubh", "Talwiinder", "Anuv Jain",
+                                        "The Weeknd", "Taylor Swift", "Drake", "Imagine Dragons", "Coldplay", "Ed Sheeran",
+                                        "Dua Lipa", "Billie Eilish", "Post Malone", "Justin Bieber", "Ariana Grande",
+                                        "Bruno Mars", "Eminem", "Kendrick Lamar", "SZA", "Travis Scott", "Olivia Rodrigo",
+                                        "BTS", "BLACKPINK", "NewJeans", "Stray Kids", "Jungkook", "YOASOBI", "Fujii Kaze"
+                                    )
+                                ).filter { it.isNotBlank() && !it.equals("Unknown Artist", ignoreCase = true) }
+                                .distinctBy { it.lowercase() }
+
+                            val localMatches = localPool
+                                .filter { it.contains(activeArtistQuery, ignoreCase = true) }
+                                .sortedByDescending { it.startsWith(activeArtistQuery, ignoreCase = true) }
+
+                            (localMatches + remoteArtistSuggestions)
+                                .distinctBy { it.lowercase() }
+                                .filterNot { cand -> selectedArtists.any { it.equals(cand, ignoreCase = true) } }
+                                .take(6)
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = customArtistInput,
+                        onValueChange = { customArtistInput = it },
+                        label = { Text("Add another artist (optional)", fontSize = 11.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = {
+                            if (activeArtistQuery.isNotEmpty()) {
+                                commitTypedArtist(activeArtistQuery)
+                            }
+                        }),
+                        trailingIcon = {
+                            if (activeArtistQuery.isNotEmpty()) {
+                                IconButton(onClick = { commitTypedArtist(activeArtistQuery) }) {
+                                    Icon(Icons.Default.Add, contentDescription = "Add artist", tint = YtPrimaryRed)
+                                }
+                            }
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = YtTextPrimary,
+                            unfocusedTextColor = YtTextPrimary,
+                            focusedBorderColor = YtPrimaryRed,
+                            unfocusedBorderColor = YtTextSecondary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (typedArtistSuggestions.isNotEmpty()) {
+                        @OptIn(ExperimentalLayoutApi::class)
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            typedArtistSuggestions.forEach { suggestion ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(YtChipBackground)
+                                        .border(1.dp, YtTextSecondary.copy(alpha = 0.3f), RoundedCornerShape(14.dp))
+                                        .clickable { commitTypedArtist(suggestion) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "+ $suggestion",
+                                        color = YtTextPrimary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val extras = customArtistInput.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    val finalArtists = (selectedArtists.toList() + extras).distinctBy { it.lowercase() }
+                    com.ytmusic.clone.data.local.TasteProfileStore.setColdStartPriors(selectedLangs.toList(), finalArtists)
+                    com.ytmusic.clone.data.network.RecommendationEngine.clearCache()
+                    showTuneTasteDialog = false
+                    refreshTrigger++
+                }) {
+                    Text("Apply & Optimize", color = YtPrimaryRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    com.ytmusic.clone.data.local.TasteProfileStore.markTasteOnboardingCompleted()
+                    showTuneTasteDialog = false
+                }) {
+                    Text("Skip", color = YtTextSecondary)
+                }
+            }
+        )
     }
 }
 

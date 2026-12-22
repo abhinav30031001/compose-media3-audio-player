@@ -48,17 +48,6 @@ import com.ytmusic.clone.data.network.RemoteConfigFetcher
 import com.ytmusic.clone.data.network.ResolveResult
 import com.ytmusic.clone.data.network.Resolved
 import com.ytmusic.clone.data.network.TierCircuitBreaker
-import android.annotation.SuppressLint
-import android.webkit.CookieManager
-import android.webkit.WebView
-import android.view.WindowManager
-import android.webkit.WebResourceRequest
-import android.webkit.WebStorage
-import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.window.DialogWindowProvider
-import android.webkit.WebViewClient
-import androidx.compose.ui.viewinterop.AndroidView
-import com.ytmusic.clone.data.network.WebSafariAuthHlsResolver
 import com.ytmusic.clone.data.network.VisionOsHlsResolver
 import com.ytmusic.clone.data.network.VisionOsPlayerClient
 import com.ytmusic.clone.data.network.VisionOsProfile
@@ -119,8 +108,6 @@ fun ClientSettingsDialog(
     var isSoakTesting by remember { mutableStateOf(false) }
     var soakStatusText by remember { mutableStateOf("") }
     var soakResults by remember { mutableStateOf<List<SoakTestResult>>(emptyList()) }
-    var isSignedIn by remember { mutableStateOf(ExtractorPrefs.hasYoutubeCookie()) }
-    var showSignInWebView by remember { mutableStateOf(false) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -157,54 +144,6 @@ fun ClientSettingsDialog(
                         .weight(1f)
                         .verticalScroll(rememberScrollState())
                 ) {
-                    // --- SECTION 0: Optional YouTube Sign-In (for LOGIN_REQUIRED tracks) ---
-                    Text(
-                        text = "YouTube Account (Restricted Tracks)",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = YtPrimaryRed
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = when {
-                            isSignedIn && ExtractorPrefs.isYoutubeCookieExpired() -> "Session expired — tap Re-Sign In"
-                            isSignedIn -> "Signed in (session encrypted on device)"
-                            else -> "Not signed in — sign in only if a song says LOGIN_REQUIRED."
-                        },
-                        fontSize = 12.sp,
-                        color = if (isSignedIn) Color(0xFF4CAF50) else YtTextSecondary
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "How it works: Normal songs and background prefetch stay 100% logged-out. Your session is only used when Tier 1 & 2 (visionOS) fail with LOGIN_REQUIRED. Use a secondary Google account to avoid any risk to your main account.",
-                        fontSize = 11.sp,
-                        color = YtTextSecondary
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { showSignInWebView = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = YtPrimaryRed),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(if (isSignedIn) "Re-Sign In" else "Sign In to YouTube", color = Color.White, fontSize = 12.sp)
-                        }
-                        if (isSignedIn) {
-                            OutlinedButton(
-                                onClick = {
-                                    ExtractorPrefs.clearYoutubeCookie()
-                                    try { CookieManager.getInstance().removeAllCookies(null) } catch (_: Throwable) {}
-                                    isSignedIn = false
-                                    Toast.makeText(context, "Signed out", Toast.LENGTH_SHORT).show()
-                                },
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text("Sign Out", color = YtTextPrimary, fontSize = 12.sp)
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(16.dp))
-
                     // --- SECTION 1: Tier Circuit Breakers ---
                     Text(
                         text = "Tier Circuit Breakers",
@@ -223,8 +162,7 @@ fun ClientSettingsDialog(
                     key(healthRefreshTrigger) {
                         val tiers = listOf(
                             VisionOsProgressiveResolver.TIER_ID to "Tier 1: visionOS Progressive (Opus 160k)",
-                            VisionOsHlsResolver.TIER_ID to "Tier 2: visionOS HLS (.m3u8 AAC Backup)",
-                            WebSafariAuthHlsResolver.TIER_ID to "Tier 3: Signed-In Web HLS (Restricted Tracks)"
+                            VisionOsHlsResolver.TIER_ID to "Tier 2: visionOS HLS (.m3u8 AAC Backup)"
                         )
 
                         tiers.forEach { (tierId, displayName) ->
@@ -735,22 +673,28 @@ fun ClientSettingsDialog(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
-                                if (!RemoteConfigFetcher.isValidVersion(visionOsVersion)) {
+                                val trimmedVos = visionOsVersion.trim()
+                                val trimmedVr = androidVrVersion.trim()
+                                val trimmedRmx = remixVersion.trim()
+                                if (!RemoteConfigFetcher.isValidVersion(trimmedVos)) {
                                     Toast.makeText(context, "Invalid visionOS version format", Toast.LENGTH_SHORT).show()
                                     return@Button
                                 }
-                                if (!RemoteConfigFetcher.isValidVersion(androidVrVersion)) {
+                                if (!RemoteConfigFetcher.isValidVersion(trimmedVr)) {
                                     Toast.makeText(context, "Invalid Android VR version format", Toast.LENGTH_SHORT).show()
                                     return@Button
                                 }
-                                if (!RemoteConfigFetcher.isValidVersion(remixVersion)) {
+                                if (!RemoteConfigFetcher.isValidVersion(trimmedRmx)) {
                                     Toast.makeText(context, "Invalid remix version format", Toast.LENGTH_SHORT).show()
                                     return@Button
                                 }
+                                visionOsVersion = trimmedVos
+                                androidVrVersion = trimmedVr
+                                remixVersion = trimmedRmx
                                 ExtractorPrefs.setVersions(
-                                    visionOs = visionOsVersion,
-                                    androidVr = androidVrVersion,
-                                    remix = remixVersion
+                                    visionOs = trimmedVos,
+                                    androidVr = trimmedVr,
+                                    remix = trimmedRmx
                                 )
                                 VisionOsPlayerClient.invalidateCache()
                                 AndroidVrPlayerClient.invalidateCache()
@@ -908,17 +852,6 @@ fun ClientSettingsDialog(
             }
         }
     }
-    if (showSignInWebView) {
-        YouTubeSignInDialog(
-            onSignedIn = { cookie ->
-                ExtractorPrefs.setYoutubeCookie(cookie)
-                isSignedIn = true
-                showSignInWebView = false
-                Toast.makeText(context, "YouTube session saved!", Toast.LENGTH_SHORT).show()
-            },
-            onDismiss = { showSignInWebView = false }
-        )
-    }
 }
 
 @Composable
@@ -943,132 +876,5 @@ private fun VersionField(
                 unfocusedBorderColor = YtProgressTrack
             )
         )
-    }
-
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun YouTubeSignInDialog(
-    onSignedIn: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    var captured by remember { mutableStateOf(false) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-
-    val allowedHosts = remember {
-        setOf("accounts.google.com", "myaccount.google.com", "youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com")
-    }
-    val ytHosts = remember {
-        setOf("youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com")
-    }
-
-    fun isAllowedUrl(url: String?, hosts: Set<String>): Boolean {
-        val u = url ?: return false
-        val uri = try { Uri.parse(u) } catch (_: Throwable) { return false }
-        if (!uri.scheme.equals("https", ignoreCase = true)) return false
-        val host = uri.host?.lowercase() ?: return false
-        return host in hosts || hosts.any { host.endsWith(".$it") }
-    }
-
-    fun wipeWebViewSession() {
-        try {
-            val cm = CookieManager.getInstance()
-            cm.removeAllCookies(null)
-            cm.flush()
-            WebStorage.getInstance().deleteAllData()
-        } catch (_: Throwable) {}
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            webViewRef?.stopLoading()
-            webViewRef?.destroy()
-            webViewRef = null
-        }
-    }
-
-    Dialog(onDismissRequest = onDismiss) {
-        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
-        SideEffect {
-            dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.9f),
-            shape = RoundedCornerShape(16.dp),
-            color = YtSurface
-        ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Sign in to YouTube", color = YtTextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = {
-                            if (captured) return@TextButton
-                            val cookie = try {
-                                CookieManager.getInstance().getCookie("https://www.youtube.com") ?: ""
-                            } catch (_: Throwable) { "" }
-                            if (cookie.contains("SAPISID=") || cookie.contains("__Secure-3PAPISID=")) {
-                                captured = true
-                                wipeWebViewSession()
-                                onSignedIn(cookie)
-                            } else {
-                                Toast.makeText(context, "Finish signing in first", Toast.LENGTH_SHORT).show()
-                            }
-                        }) {
-                            Text("Done", color = YtPrimaryRed, fontWeight = FontWeight.Bold)
-                        }
-                        TextButton(onClick = {
-                            wipeWebViewSession()
-                            onDismiss()
-                        }) {
-                            Text("Cancel", color = YtTextSecondary)
-                        }
-                    }
-                }
-                AndroidView(
-                    factory = { ctx ->
-                        wipeWebViewSession()
-                        WebView(ctx).apply {
-                            webViewRef = this
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            CookieManager.getInstance().setAcceptCookie(true)
-                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                    return !isAllowedUrl(request?.url?.toString(), allowedHosts)
-                                }
-
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    super.onPageFinished(view, url)
-                                    if (captured || !isAllowedUrl(url, ytHosts)) return
-                                    val cookie = try {
-                                        CookieManager.getInstance().getCookie("https://www.youtube.com") ?: ""
-                                    } catch (_: Throwable) { "" }
-                                    if (cookie.contains("SAPISID=") || cookie.contains("__Secure-3PAPISID=")) {
-                                        captured = true
-                                        wipeWebViewSession()
-                                        onSignedIn(cookie)
-                                    }
-                                }
-                            }
-                            loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://music.youtube.com/")
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-        }
     }
 }

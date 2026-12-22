@@ -2,14 +2,18 @@ package com.ytmusic.clone.player
 
 import android.util.Log
 import com.ytmusic.clone.data.network.DiagnosticLogger
-import com.ytmusic.clone.data.network.WebSafariAuthHlsResolver
 import com.ytmusic.clone.data.network.YouTubeExtractor
 import com.ytmusic.clone.data.network.YouTubeExtractor.ResolvedStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -30,7 +34,8 @@ object PrefetchManager {
 
     private data class CachedResolved(
         val timestampMs: Long,
-        val stream: ResolvedStream
+        val stream: ResolvedStream,
+        val epoch: Long
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -43,6 +48,7 @@ object PrefetchManager {
     }
 
     private val ongoingJobs = mutableMapOf<String, Job>()
+    private val cacheEpoch = AtomicLong(0L)
 
     /** Called after a track was pre-resolved (used to pre-buffer its first seconds into the audio cache). */
     @Volatile
@@ -59,7 +65,7 @@ object PrefetchManager {
             val entry = cache[videoId]
             if (entry != null) {
                 val age = System.currentTimeMillis() - entry.timestampMs
-                if (age > TTL_MS) {
+                if (entry.epoch != cacheEpoch.get() || age > TTL_MS) {
                     Log.d(TAG, "Prefetched stream for $videoId expired (${age / 1000}s old), evicting")
                     cache.remove(videoId)
                     null
@@ -92,7 +98,7 @@ object PrefetchManager {
             return mutex.withLock {
                 val entry = cache[videoId] ?: return@withLock null
                 val age = System.currentTimeMillis() - entry.timestampMs
-                if (age > TTL_MS) {
+                if (entry.epoch != cacheEpoch.get() || age > TTL_MS) {
                     cache.remove(videoId)
                     null
                 } else {
@@ -115,7 +121,7 @@ object PrefetchManager {
      * Manually inserts a pre-resolved stream into cache (useful for testing).
      */
     suspend fun putPrefetched(videoId: String, stream: ResolvedStream, timestampMs: Long = System.currentTimeMillis()) = mutex.withLock {
-        cache[videoId] = CachedResolved(timestampMs, stream)
+        cache[videoId] = CachedResolved(timestampMs, stream, cacheEpoch.get())
     }
 
     /**
@@ -125,59 +131,63 @@ object PrefetchManager {
         if (videoId.isBlank()) return
 
         scope.launch {
-            val shouldLaunch = mutex.withLock {
+            val jobToStart: Job? = mutex.withLock {
+                val currentEpoch = cacheEpoch.get()
                 val existing = cache[videoId]
-                if (existing != null && (System.currentTimeMillis() - existing.timestampMs) < TTL_MS) {
+                if (existing != null && existing.epoch == currentEpoch && (System.currentTimeMillis() - existing.timestampMs) < TTL_MS) {
                     Log.d(TAG, "Track $videoId already pre-resolved in cache, skipping prefetch")
-                    false
+                    null
                 } else if (ongoingJobs[videoId]?.isActive == true) {
                     Log.d(TAG, "Prefetch for $videoId already in progress")
-                    false
+                    null
                 } else {
-                    true
-                }
-            }
-
-            if (!shouldLaunch) return@launch
-
-            val job = scope.launch {
-                try {
-                    Log.i(TAG, "Starting background prefetch for upcoming track: $videoId")
-                    val startTime = System.currentTimeMillis()
-                    val stream = YouTubeExtractor.resolveAudioStream(
-                        videoId = videoId,
-                        skipClients = setOf(WebSafariAuthHlsResolver.TIER_ID),
-                        keepDiagnostics = true,
-                        forceFresh = false,
-                        recordBreaker = false
-                    )
-                    if (stream != null) {
-                        val latency = System.currentTimeMillis() - startTime
-                        mutex.withLock {
-                            cache[videoId] = CachedResolved(System.currentTimeMillis(), stream)
+                    val lazyJob = scope.launch(start = CoroutineStart.LAZY) {
+                        try {
+                            Log.i(TAG, "Starting background prefetch for upcoming track: $videoId")
+                            val startTime = System.currentTimeMillis()
+                            val stream = YouTubeExtractor.resolveAudioStream(
+                                videoId = videoId,
+                                keepDiagnostics = true,
+                                forceFresh = false,
+                                recordBreaker = false
+                            )
+                            if (stream != null && cacheEpoch.get() == currentEpoch) {
+                                val latency = System.currentTimeMillis() - startTime
+                                mutex.withLock {
+                                    if (cacheEpoch.get() == currentEpoch) {
+                                        cache[videoId] = CachedResolved(System.currentTimeMillis(), stream, currentEpoch)
+                                    }
+                                }
+                                Log.i(TAG, "Prefetch successful for $videoId via ${stream.client} in ${latency}ms")
+                                try { onResolved?.invoke(videoId, stream) } catch (_: Exception) {}
+                                DiagnosticLogger.log(
+                                    tierId = stream.client,
+                                    status = "PREFETCH_SUCCESS",
+                                    probeResult = "Pre-resolved $videoId (${stream.format}) in ${latency}ms"
+                                )
+                            } else if (stream == null) {
+                                Log.w(TAG, "Prefetch failed for $videoId: no stream returned")
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Prefetch exception for $videoId: ${e.javaClass.simpleName}")
+                        } finally {
+                            val selfJob = coroutineContext[Job]
+                            withContext(NonCancellable) {
+                                mutex.withLock {
+                                    if (ongoingJobs[videoId] === selfJob) {
+                                        ongoingJobs.remove(videoId)
+                                    }
+                                }
+                            }
                         }
-                        Log.i(TAG, "Prefetch successful for $videoId via ${stream.client} in ${latency}ms")
-                        try { onResolved?.invoke(videoId, stream) } catch (_: Exception) {}
-                        DiagnosticLogger.log(
-                            tierId = stream.client,
-                            status = "PREFETCH_SUCCESS",
-                            probeResult = "Pre-resolved $videoId (${stream.format}) in ${latency}ms"
-                        )
-                    } else {
-                        Log.w(TAG, "Prefetch failed for $videoId: no stream returned")
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Prefetch exception for $videoId: ${e.javaClass.simpleName}")
-                } finally {
-                    mutex.withLock {
-                        ongoingJobs.remove(videoId)
-                    }
+                    ongoingJobs[videoId] = lazyJob
+                    lazyJob
                 }
             }
-
-            mutex.withLock {
-                ongoingJobs[videoId] = job
-            }
+            jobToStart?.start()
         }
     }
 
@@ -185,6 +195,7 @@ object PrefetchManager {
      * Clear all pre-resolved streams (e.g. on network switch, playback stop, or full reset).
      */
     suspend fun clear() = mutex.withLock {
+        cacheEpoch.incrementAndGet()
         cache.clear()
         ongoingJobs.values.forEach { it.cancel() }
         ongoingJobs.clear()
@@ -194,6 +205,7 @@ object PrefetchManager {
      * Non-suspending clear helper for calling from synchronous lifecycle hooks.
      */
     fun clearCache() {
+        cacheEpoch.incrementAndGet()
         scope.launch {
             clear()
         }

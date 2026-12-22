@@ -24,6 +24,7 @@ class YTMusicApplication : Application(), ImageLoaderFactory {
         ExtractorPrefs.init(this)
         DownloadManager.init(this)
         LibraryStore.init(this)
+        com.ytmusic.clone.data.local.TasteProfileStore.init(this)
         PlayerStateStore.init(this)
         MusicPlayerManager.getOrCreatePlayer(this)
     }

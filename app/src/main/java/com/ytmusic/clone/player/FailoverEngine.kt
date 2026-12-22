@@ -33,14 +33,17 @@ object FailoverEngine {
         hasRetriedSameClient: Boolean,
         failoverCount: Int = 0,
         maxFailovers: Int = 2,
-        playedLong: Boolean
+        playedLong: Boolean,
+        positionMs: Long = Long.MAX_VALUE
     ): FailoverDecision {
         val isHttp403 = httpStatusCode == 403
         val isHttp410 = httpStatusCode == 410
-        val isBadHttpStatus = (errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) && (isHttp403 || isHttp410)
+        val isHttp5xx = httpStatusCode != null && httpStatusCode in 500..504
+        val isHttp429 = httpStatusCode == 429
+        val isBadHttpStatus = (errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) && (isHttp403 || isHttp410 || isHttp5xx || isHttp429)
 
-        // Only handle 403, 410, bad http status with 403/410, or EOF/timeout/stall
-        if (!isHttp403 && !isHttp410 && !isBadHttpStatus && !isEofOrTimeout) {
+        // Handle 403, 410, 429, 5xx edge errors, or EOF/timeout/stall
+        if (!isHttp403 && !isHttp410 && !isHttp5xx && !isHttp429 && !isBadHttpStatus && !isEofOrTimeout) {
             return FailoverDecision(
                 action = FailoverDecision.Action.NONE,
                 blameCircuitBreaker = false,
@@ -48,8 +51,9 @@ object FailoverEngine {
             )
         }
 
-        // 1. One forceFresh same-tier retry on 403 before switching tiers
-        if (isHttp403 && !hasRetriedSameClient) {
+        // 1. One forceFresh same-tier retry on mid-track 403 (expired URL); skip straight to failover at track start
+        val isTrackStart = positionMs in 0L..1_999L
+        if (isHttp403 && !hasRetriedSameClient && !isTrackStart) {
             return FailoverDecision(
                 action = FailoverDecision.Action.RETRY_SAME_TIER_FRESH,
                 blameCircuitBreaker = false,

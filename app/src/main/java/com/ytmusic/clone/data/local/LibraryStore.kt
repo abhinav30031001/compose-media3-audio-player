@@ -76,7 +76,8 @@ object LibraryStore {
     private val lock = Any()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var file: File? = null
-    private var loadFailed = false
+    @Volatile private var loadFailed = false
+    private val persistEpoch = java.util.concurrent.atomic.AtomicLong(0L)
 
     private val _liked = MutableStateFlow<List<Song>>(emptyList())
     val liked = _liked.asStateFlow()
@@ -93,35 +94,52 @@ object LibraryStore {
         if (!f.exists()) return
         try {
             val rawBytes = SafeAtomicFile.readBytes(f)
-            val text = LocalCrypto.decryptOrMigrate(rawBytes, AAD_NAME)
-            if (text == null) {
-                loadFailed = true
-                val corruptFile = File(f.parentFile, "$FILE_NAME.corrupt")
-                if (!corruptFile.exists()) {
-                    f.renameTo(corruptFile)
+            val text = when (val dec = LocalCrypto.decryptResult(rawBytes, AAD_NAME)) {
+                is DecryptResult.Success -> dec.plainText
+                is DecryptResult.KeyUnavailable -> {
+                    loadFailed = true
+                    android.util.Log.w("LibraryStore", "Keystore temporarily unavailable, leaving library.json intact")
+                    return
                 }
-                android.util.Log.w("LibraryStore", "Decryption failed, preserving corrupt file and skipping overwrites")
+                is DecryptResult.Corrupt, DecryptResult.Empty -> {
+                    loadFailed = true
+                    val corruptFile = File(f.parentFile, "$FILE_NAME.corrupt")
+                    if (!corruptFile.exists()) {
+                        f.renameTo(corruptFile)
+                    }
+                    android.util.Log.w("LibraryStore", "Decryption failed, preserving corrupt file and skipping overwrites")
+                    return
+                }
+            }
+            val data = gson.fromJson(text, LibraryData::class.java) ?: run {
+                loadFailed = true
                 return
             }
             loadFailed = false
-            val data = gson.fromJson(text, LibraryData::class.java) ?: return
             _liked.value = data.liked ?: emptyList()
             _playlists.value = data.playlists ?: emptyList()
             _history.value = data.history ?: emptyList()
         } catch (e: Exception) {
+            loadFailed = true
             android.util.Log.w("LibraryStore", e.javaClass.simpleName)
         }
     }
 
     private fun persist() {
-        if (loadFailed) {
-            android.util.Log.w("LibraryStore", "Skipping persist: loadFailed is true, avoiding overwriting unreadable data")
-            return
-        }
-        val snapshot = LibraryData(_liked.value, _playlists.value, _history.value)
+        val snapshot: LibraryData
+        val mySeq: Long
         val f = file ?: return
+        synchronized(lock) {
+            if (loadFailed) {
+                android.util.Log.w("LibraryStore", "Skipping persist: loadFailed is true, avoiding overwriting unreadable data")
+                return
+            }
+            mySeq = persistEpoch.incrementAndGet()
+            snapshot = LibraryData(_liked.value, _playlists.value, _history.value)
+        }
         ioScope.launch {
             synchronized(lock) {
+                if (loadFailed || persistEpoch.get() != mySeq) return@synchronized
                 try {
                     val encrypted = LocalCrypto.encrypt(gson.toJson(snapshot), AAD_NAME)
                     SafeAtomicFile.writeBytes(f, encrypted)
@@ -135,15 +153,17 @@ object LibraryStore {
     }
 
     fun clearAll() {
-        loadFailed = false
-        val f = file
-        if (f != null) {
-            val corruptFile = File(f.parentFile, "$FILE_NAME.corrupt")
-            if (corruptFile.exists()) corruptFile.delete()
+        synchronized(lock) {
+            loadFailed = false
+            val f = file
+            if (f != null) {
+                val corruptFile = File(f.parentFile, "$FILE_NAME.corrupt")
+                if (corruptFile.exists()) corruptFile.delete()
+            }
+            _liked.value = emptyList()
+            _playlists.value = emptyList()
+            _history.value = emptyList()
         }
-        _liked.value = emptyList()
-        _playlists.value = emptyList()
-        _history.value = emptyList()
         persist()
     }
 
@@ -209,6 +229,7 @@ object LibraryStore {
             nowLiked = true
         }
         persist()
+        TasteProfileStore.recordLike(song, nowLiked)
         return nowLiked
     }
 
@@ -216,7 +237,7 @@ object LibraryStore {
 
     /** Returns the new playlist id, or null if the name was empty. */
     fun createPlaylist(name: String): String? {
-        val trimmed = name.trim()
+        val trimmed = sanitizeText(name, 128)
         if (trimmed.isEmpty()) return null
         val id = "pl_" + System.currentTimeMillis()
         _playlists.value = _playlists.value + Playlist(id, trimmed, emptyList())
@@ -226,7 +247,7 @@ object LibraryStore {
 
     /** Creates a playlist initialized with a list of songs. */
     fun createPlaylistWithSongs(name: String, songs: List<Song>): String? {
-        val trimmed = name.trim()
+        val trimmed = sanitizeText(name, 128)
         if (trimmed.isEmpty()) return null
         val id = "pl_" + System.currentTimeMillis()
         _playlists.value = _playlists.value + Playlist(id, trimmed, songs.map { clean(it) })

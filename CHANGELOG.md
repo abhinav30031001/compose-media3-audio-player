@@ -23,3 +23,15 @@
 - Fixed lockscreen foreground service drops and restored monochrome Heart/Repeat/Play Emblem notification icons.
 - Added playlist sorting (**Recently added**, **Default**, **Title A–Z**, **Artist A–Z**) and in-playlist search.
 - Added `Song | Video` mode, edge-to-edge landscape fullscreen with Fit/Fill and pinch-to-zoom, and `OfficialVideoMatcher`.
+
+## v7.63
+- Fix: mini-player pull-up and full-player swipe-up-for-queue (first drag event had a zero vertical delta, so the axis locked wrong).
+
+## v7.64
+- Polish: critically damped springs (no bounce), eased mini/full cross-fade, slightly slower song-swipe slides.
+
+## v7.66
+- Fix: jitter at the ends of panel/queue animations. MainApp and FullPlayerSheet no longer recompose every frame (derived mount flags, graphicsLayer-only reads); fling velocity capped so the spring cannot overshoot into the clamp; mini/full unmount only when fully settled.
+
+## v7.68
+- Fix: jerk at the end of panel/queue open+close. Springs (long creeping tail) replaced by eased fixed-duration tweens (PanelMotion); mini/full cross-dissolve now sums to 1 (no dark gap); full player is mounted before the open animation starts so its first composition cannot skip frames.

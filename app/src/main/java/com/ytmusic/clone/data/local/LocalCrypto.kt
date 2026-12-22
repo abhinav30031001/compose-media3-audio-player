@@ -32,6 +32,7 @@ object AndroidKeystoreKeyProvider : KeyProvider {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "ytmusic_local_v1"
 
+    @Synchronized
     override fun key(): SecretKey {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -59,9 +60,17 @@ object AndroidKeystoreKeyProvider : KeyProvider {
  * Phase A3: Local storage encryption with AEAD binding (ENC2) and zero hardcoded fallbacks.
  * Protects private JSON files (library.json, player_state.json, downloaded_songs.json).
  */
+sealed class DecryptResult {
+    data class Success(val plainText: String, val needsReencrypt: Boolean = false) : DecryptResult()
+    data class KeyUnavailable(val cause: Throwable?) : DecryptResult()
+    data class Corrupt(val reason: String) : DecryptResult()
+    data object Empty : DecryptResult()
+}
+
 object LocalCrypto {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val GCM_TAG_LENGTH_BITS = 128
+    private const val GCM_TAG_LENGTH_BYTES = 16
     private const val HEADER_ENC1 = "ENC1"
     private const val HEADER_ENC2 = "ENC2"
 
@@ -84,8 +93,8 @@ object LocalCrypto {
         return buffer.array()
     }
 
-    fun decryptOrMigrate(bytes: ByteArray, aadName: String): String? {
-        if (bytes.isEmpty()) return null
+    fun decryptResult(bytes: ByteArray, aadName: String): DecryptResult {
+        if (bytes.isEmpty()) return DecryptResult.Empty
 
         val isEnc2 = bytes.size >= 5 &&
                 bytes[0] == 'E'.code.toByte() &&
@@ -102,33 +111,52 @@ object LocalCrypto {
         if (!isEnc1 && !isEnc2) {
             // Transparent migration: file is still plaintext JSON
             return try {
-                String(bytes, Charsets.UTF_8)
-            } catch (_: Exception) {
-                null
+                DecryptResult.Success(String(bytes, Charsets.UTF_8), needsReencrypt = true)
+            } catch (e: Exception) {
+                DecryptResult.Corrupt(e.javaClass.simpleName)
             }
         }
 
-        return try {
-            val buffer = ByteBuffer.wrap(bytes)
-            val magic = ByteArray(4)
-            buffer.get(magic)
-            val ivLen = buffer.get().toInt() and 0xFF
-            val iv = ByteArray(ivLen)
-            buffer.get(iv)
-            val cipherText = ByteArray(buffer.remaining())
-            buffer.get(cipherText)
+        val buffer = ByteBuffer.wrap(bytes)
+        val magic = ByteArray(4)
+        buffer.get(magic)
+        val ivLen = buffer.get().toInt() and 0xFF
+        if (ivLen !in 12..16) {
+            return DecryptResult.Corrupt("Invalid IV length: $ivLen")
+        }
+        if (bytes.size < 5 + ivLen + GCM_TAG_LENGTH_BYTES) {
+            return DecryptResult.Corrupt("Truncated ciphertext")
+        }
+        val iv = ByteArray(ivLen)
+        buffer.get(iv)
+        val cipherText = ByteArray(buffer.remaining())
+        buffer.get(cipherText)
 
-            val key = keyProvider.key()
+        val key = try {
+            keyProvider.key()
+        } catch (e: CryptoUnavailableException) {
+            android.util.Log.w("LocalCrypto", e.javaClass.simpleName)
+            return DecryptResult.KeyUnavailable(e)
+        }
+
+        return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
             if (isEnc2) {
                 cipher.updateAAD(aadName.toByteArray(Charsets.UTF_8))
             }
             val decrypted = cipher.doFinal(cipherText)
-            String(decrypted, Charsets.UTF_8)
+            DecryptResult.Success(String(decrypted, Charsets.UTF_8), needsReencrypt = isEnc1)
         } catch (e: Exception) {
             android.util.Log.w("LocalCrypto", e.javaClass.simpleName)
-            null
+            DecryptResult.Corrupt(e.javaClass.simpleName)
+        }
+    }
+
+    fun decryptOrMigrate(bytes: ByteArray, aadName: String): String? {
+        return when (val result = decryptResult(bytes, aadName)) {
+            is DecryptResult.Success -> result.plainText
+            else -> null
         }
     }
 }

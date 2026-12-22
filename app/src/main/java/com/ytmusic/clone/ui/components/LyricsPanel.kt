@@ -95,6 +95,8 @@ internal fun LyricsPanel(
                     }
                 }
 
+                val canRomanize = remember(lyrics.text) { LyricsRomanizer.hasNonLatinScript(lyrics.text) }
+                var showRomanized by remember(lyrics.text) { mutableStateOf(false) }
                 val listState = rememberLazyListState()
 
                 // Auto-scroll to keep active line centered (with 2 preceding lines visible for context)
@@ -132,11 +134,32 @@ internal fun LyricsPanel(
                                 letterSpacing = 0.5.sp
                             )
                         }
-                        Text(
-                            text = "Tap line to seek",
-                            fontSize = 10.sp,
-                            color = YtTextSecondary
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (canRomanize) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (showRomanized) YtPrimaryRed else Color.White.copy(alpha = 0.14f))
+                                        .clickable { showRomanized = !showRomanized }
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = if (showRomanized) "Original" else "Romanize",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Tap line to seek",
+                                fontSize = 10.sp,
+                                color = YtTextSecondary
+                            )
+                        }
                     }
 
                     LazyColumn(
@@ -173,13 +196,26 @@ internal fun LyricsPanel(
                                     }
                                     .padding(vertical = 4.dp)
                             ) {
-                                Text(
-                                    text = line.text,
-                                    color = if (isActive) Color.White else YtTextSecondary,
-                                    fontSize = if (isActive) 21.sp else 17.sp,
-                                    fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                    lineHeight = if (isActive) 30.sp else 24.sp
-                                )
+                                val displayText = remember(line.text, showRomanized) {
+                                    if (showRomanized) LyricsRomanizer.romanizeLine(line.text) else line.text
+                                }
+                                Column {
+                                    Text(
+                                        text = displayText,
+                                        color = if (isActive) Color.White else YtTextSecondary,
+                                        fontSize = if (isActive) 21.sp else 17.sp,
+                                        fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                        lineHeight = if (isActive) 30.sp else 24.sp
+                                    )
+                                    if (showRomanized && displayText != line.text) {
+                                        Text(
+                                            text = line.text,
+                                            color = YtTextSecondary.copy(alpha = 0.65f),
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp
+                                        )
+                                    }
+                                }
                             }
                         }
 

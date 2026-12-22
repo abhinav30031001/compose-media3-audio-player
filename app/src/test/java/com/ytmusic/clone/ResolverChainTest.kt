@@ -323,7 +323,7 @@ class ResolverChainTest {
 
     @Test
     fun leastRecentlyFailedFallbackAttemptsOldestFailedTier() = runBlocking {
-        val t0 = System.currentTimeMillis()
+        val t0 = TierCircuitBreaker.monotonicNowMs()
         val tier1 = FakeResolver("tier1")
         val tier2 = FakeResolver("tier2")
 
@@ -509,7 +509,7 @@ class ResolverChainTest {
             )
         )
 
-        val t0 = System.currentTimeMillis()
+        val t0 = TierCircuitBreaker.monotonicNowMs()
         // Trip both tiers into OPEN (tier1 oldest failure, tier2 newest)
         repeat(3) { TierCircuitBreaker.recordFailure("tier1", t0 - 500L) }
         repeat(3) { TierCircuitBreaker.recordFailure("tier2", t0) }
@@ -632,7 +632,7 @@ class ResolverChainTest {
         assertNull(PrefetchManager.getPrefetched("song123"))
 
         // 4. Expiry: put expired entry (> 10 mins old)
-        val expiredTime = System.currentTimeMillis() - (11 * 60 * 1000L)
+        val expiredTime = TierCircuitBreaker.monotonicNowMs() - (11 * 60 * 1000L)
         PrefetchManager.putPrefetched("songExpired", mockStream, timestampMs = expiredTime)
         assertNull("Expired prefetch entry must be evicted", PrefetchManager.getPrefetched("songExpired"))
     }

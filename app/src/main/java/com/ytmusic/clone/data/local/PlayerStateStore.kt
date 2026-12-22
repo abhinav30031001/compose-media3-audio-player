@@ -28,7 +28,7 @@ object PlayerStateStore {
     private val gson = Gson()
     private val lock = Any()
     private var file: File? = null
-    private var loadFailed = false
+    @Volatile private var loadFailed = false
 
     fun init(context: Context) {
         file = File(context.applicationContext.filesDir, FILE_NAME)
@@ -67,18 +67,28 @@ object PlayerStateStore {
             if (!f.exists()) return null
             return try {
                 val rawBytes = SafeAtomicFile.readBytes(f)
-                val text = LocalCrypto.decryptOrMigrate(rawBytes, AAD_NAME)
-                if (text == null) {
-                    loadFailed = true
-                    val corruptFile = File(f.parentFile, "$FILE_NAME.corrupt")
-                    if (!corruptFile.exists()) {
-                        f.renameTo(corruptFile)
+                val text = when (val dec = LocalCrypto.decryptResult(rawBytes, AAD_NAME)) {
+                    is DecryptResult.Success -> dec.plainText
+                    is DecryptResult.KeyUnavailable -> {
+                        loadFailed = true
+                        android.util.Log.w("PlayerStateStore", "Keystore temporarily unavailable, leaving player_state.json intact")
+                        return null
                     }
-                    android.util.Log.w("PlayerStateStore", "Decryption failed, preserving corrupt file and skipping overwrites")
+                    is DecryptResult.Corrupt, DecryptResult.Empty -> {
+                        loadFailed = true
+                        val corruptFile = File(f.parentFile, "$FILE_NAME.corrupt")
+                        if (!corruptFile.exists()) {
+                            f.renameTo(corruptFile)
+                        }
+                        android.util.Log.w("PlayerStateStore", "Decryption failed, preserving corrupt file and skipping overwrites")
+                        return null
+                    }
+                }
+                val s = gson.fromJson(text, SavedPlayerState::class.java) ?: run {
+                    loadFailed = true
                     return null
                 }
                 loadFailed = false
-                val s = gson.fromJson(text, SavedPlayerState::class.java) ?: return null
                 val song = s.song
                 if (song == null || song.id.isBlank()) return null
                 s.copy(
@@ -86,6 +96,7 @@ object PlayerStateStore {
                     originalQueue = s.originalQueue?.filter { it.id.isNotBlank() }
                 )
             } catch (e: Exception) {
+                loadFailed = true
                 android.util.Log.w("PlayerStateStore", e.javaClass.simpleName)
                 null
             }

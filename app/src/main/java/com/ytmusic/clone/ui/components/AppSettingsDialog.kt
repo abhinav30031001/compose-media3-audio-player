@@ -28,7 +28,9 @@ import com.ytmusic.clone.data.local.PlayerStateStore
 import com.ytmusic.clone.data.local.DownloadManager
 import com.ytmusic.clone.player.AudioCache
 import com.ytmusic.clone.data.local.ExtractorPrefs
+import com.ytmusic.clone.data.network.AppUpdater
 import com.ytmusic.clone.player.PrefetchManager
+import kotlinx.coroutines.launch
 import com.ytmusic.clone.ui.theme.*
 
 @Composable
@@ -46,7 +48,15 @@ fun AppSettingsDialog(
     val autoplayEnabled by MusicPlayerManager.autoplayEnabled.collectAsState()
     val crossfadeSec by MusicPlayerManager.crossfadeSeconds.collectAsState()
     var lyricsEnabled by remember { mutableStateOf(ExtractorPrefs.isLyricsLookupEnabled()) }
+    var showRecMetrics by remember { mutableStateOf(false) }
     var showEraseAllConfirm by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
+    val currentAppVersion = remember { AppUpdater.getCurrentVersionName(context) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var availableUpdate by remember { mutableStateOf<AppUpdater.UpdateInfo?>(null) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var updateProgress by remember { mutableIntStateOf(0) }
+    var updateStatusError by remember { mutableStateOf<String?>(null) }
 
     if (showDeveloperDiagnostics) {
         ClientSettingsDialog(onDismiss = { showDeveloperDiagnostics = false })
@@ -164,6 +174,13 @@ fun AppSettingsDialog(
                 )
 
                 SettingsRowItem(
+                    icon = Icons.Default.Info,
+                    title = "Recommendation Metrics",
+                    subtitle = "On-device hit rate, taps & completion stats per feed source",
+                    onClick = { showRecMetrics = true }
+                )
+
+                SettingsRowItem(
                     icon = Icons.Default.SaveAlt,
                     title = "Backup & Restore Library",
                     subtitle = "Export or restore playlists and liked songs via JSON",
@@ -215,6 +232,7 @@ fun AppSettingsDialog(
                             OutlinedButton(
                                 onClick = {
                                     LibraryStore.clearHistory()
+                                    com.ytmusic.clone.data.network.RecommendationEngine.clearCache()
                                     Toast.makeText(context, "Listening history cleared", Toast.LENGTH_SHORT).show()
                                 },
                                 shape = RoundedCornerShape(16.dp),
@@ -277,6 +295,49 @@ fun AppSettingsDialog(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(16.dp))
+
+                SettingsSectionHeader("App Updates")
+
+                SettingsRowItem(
+                    icon = Icons.Default.SystemUpdate,
+                    title = "Check for updates",
+                    subtitle = if (isCheckingUpdate) {
+                        "Checking GitHub Releases…"
+                    } else {
+                        "Current version v$currentAppVersion · Tap to check"
+                    },
+                    onClick = {
+                        if (!isCheckingUpdate && !isDownloadingUpdate) {
+                            isCheckingUpdate = true
+                            coroutineScope.launch {
+                                when (val result = AppUpdater.checkForUpdate(context)) {
+                                    is AppUpdater.CheckResult.Available -> {
+                                        updateStatusError = null
+                                        updateProgress = 0
+                                        availableUpdate = result.info
+                                    }
+                                    is AppUpdater.CheckResult.UpToDate -> {
+                                        Toast.makeText(
+                                            context,
+                                            "You're on the latest version (v${result.currentVersion})",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    is AppUpdater.CheckResult.Error -> {
+                                        Toast.makeText(
+                                            context,
+                                            result.message,
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                                isCheckingUpdate = false
+                            }
+                        }
+                    }
+                )
+
                 Spacer(modifier = Modifier.height(20.dp))
 
                 // Close
@@ -307,6 +368,8 @@ fun AppSettingsDialog(
                     AudioCache.clear(context)
                     PrefetchManager.clearCache()
                     ExtractorPrefs.clearVisitorData()
+                    com.ytmusic.clone.data.local.TasteProfileStore.clearAll()
+                    com.ytmusic.clone.data.network.RecommendationEngine.clearCache()
                     showEraseAllConfirm = false
                     Toast.makeText(context, "All app data, library, and downloads erased", Toast.LENGTH_LONG).show()
                 }) {
@@ -316,6 +379,166 @@ fun AppSettingsDialog(
             dismissButton = {
                 TextButton(onClick = { showEraseAllConfirm = false }) {
                     Text("Cancel", color = YtTextPrimary)
+                }
+            }
+        )
+    }
+
+    availableUpdate?.let { info ->
+        AlertDialog(
+            onDismissRequest = {
+                if (!isDownloadingUpdate) {
+                    availableUpdate = null
+                    updateStatusError = null
+                }
+            },
+            containerColor = YtSurface,
+            titleContentColor = YtTextPrimary,
+            textContentColor = YtTextSecondary,
+            title = {
+                Text(
+                    text = "Update available (v${info.versionName})",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val sizeText = if (info.apkSizeBytes > 0L) {
+                        val mb = info.apkSizeBytes / (1024.0 * 1024.0)
+                        String.format(java.util.Locale.US, "%.1f MB", mb)
+                    } else {
+                        "Verified APK"
+                    }
+                    Text(
+                        text = "Installed: v$currentAppVersion  •  New: ${info.tagName} ($sizeText)",
+                        fontSize = 12.sp,
+                        color = YtTextSecondary
+                    )
+                    if (info.releaseNotes.isNotBlank()) {
+                        Text(
+                            text = info.releaseNotes,
+                            fontSize = 12.sp,
+                            color = YtTextPrimary,
+                            lineHeight = 17.sp
+                        )
+                    }
+                    if (isDownloadingUpdate) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { (updateProgress / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = YtPrimaryRed,
+                            trackColor = YtSurfaceVariant
+                        )
+                        Text(
+                            text = if (updateProgress < 100) "Downloading & verifying… $updateProgress%" else "Verified! Opening installer…",
+                            fontSize = 11.sp,
+                            color = YtTextSecondary
+                        )
+                    }
+                    updateStatusError?.let { err ->
+                        Text(
+                            text = err,
+                            fontSize = 12.sp,
+                            color = Color(0xFFFF5252)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !isDownloadingUpdate,
+                    onClick = {
+                        isDownloadingUpdate = true
+                        updateStatusError = null
+                        updateProgress = 0
+                        coroutineScope.launch {
+                            val result = AppUpdater.downloadAndVerify(context, info) { pct ->
+                                updateProgress = pct
+                            }
+                            isDownloadingUpdate = false
+                            result.onSuccess { apkFile ->
+                                when (val install = AppUpdater.launchInstall(context, apkFile)) {
+                                    is AppUpdater.InstallResult.Launched -> {
+                                        availableUpdate = null
+                                    }
+                                    is AppUpdater.InstallResult.PermissionSettingsOpened -> {
+                                        Toast.makeText(
+                                            context,
+                                            "Allow installs from this app, then tap Update Now again.",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                    is AppUpdater.InstallResult.Error -> {
+                                        updateStatusError = install.message
+                                    }
+                                }
+                            }.onFailure { err ->
+                                updateStatusError = err.message ?: "Update failed"
+                            }
+                        }
+                    }
+                ) {
+                    Text(
+                        text = if (isDownloadingUpdate) "Downloading…" else "Update Now",
+                        color = YtPrimaryRed,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isDownloadingUpdate,
+                    onClick = {
+                        availableUpdate = null
+                        updateStatusError = null
+                    }
+                ) {
+                    Text("Later", color = YtTextPrimary)
+                }
+            }
+        )
+    }
+
+    if (showRecMetrics) {
+        val metrics = remember { com.ytmusic.clone.data.local.TasteProfileStore.getAllSourceMetrics() }
+        AlertDialog(
+            onDismissRequest = { showRecMetrics = false },
+            containerColor = YtSurface,
+            title = { Text("Recommendation Metrics", color = YtTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (metrics.isEmpty()) {
+                        Text(
+                            "No impressions recorded yet. Browse Home and play songs to populate local metrics.",
+                            color = YtTextSecondary,
+                            fontSize = 13.sp
+                        )
+                    } else {
+                        metrics.forEach { m ->
+                            val hitPct = (m.hitRate * 100).toInt()
+                            val compPct = (m.completionRate * 100).toInt()
+                            Text(
+                                text = "${m.source}: ${m.impressions} impr · ${m.taps} taps (${hitPct}%) · ${m.completes}✓ / ${m.skips}✕ (${compPct}%)",
+                                color = YtTextPrimary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showRecMetrics = false }) { Text("Close", color = YtPrimaryRed) }
+            },
+            dismissButton = {
+                if (metrics.isNotEmpty()) {
+                    TextButton(onClick = {
+                        com.ytmusic.clone.data.local.TasteProfileStore.clearSourceMetrics()
+                        showRecMetrics = false
+                    }) { Text("Reset", color = YtTextSecondary) }
                 }
             }
         )

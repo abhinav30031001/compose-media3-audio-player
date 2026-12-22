@@ -1,135 +1,138 @@
-# Compose Media3 Audio & DSP Player
+# 🎵 YouTube Music Android Client (v7.57 Hardened)
 
-<p align="left">
-  <img src="https://img.shields.io/badge/Kotlin-2.0.0-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin 2.0.0" />
-  <img src="https://img.shields.io/badge/Jetpack_Compose-Material_3-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
-  <img src="https://img.shields.io/badge/AndroidX_Media3-1.3.1-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Media3 1.3.1" />
-  <img src="https://img.shields.io/badge/Tests-149_Passing-2EA44F?style=for-the-badge" alt="149 Unit Tests" />
-  <img src="https://img.shields.io/badge/Min_SDK-26-0F9D58?style=for-the-badge" alt="Min SDK 26" />
-  <img src="https://img.shields.io/badge/License-MIT-lightgrey?style=for-the-badge" alt="MIT License" />
-</p>
-
-An ultra-lightweight (~2.2 MB), privacy-hardened Android audio streaming and DSP player built with **Kotlin 2.0.0**, **Jetpack Compose (Material 3)**, and **AndroidX Media3 (ExoPlayer)**. Engineered with hardware-backed Keystore AEAD encryption, strict SSRF/DNS-rebinding defenses, zero telemetry, synchronized LRC lyrics, and real-time audio DSP controls.
+An ultra-lightweight (~2.2 MB), privacy-hardened Android music client built with **Kotlin**, **Jetpack Compose**, and **AndroidX Media3 (ExoPlayer)**. Featuring a 100% on-device multi-client extraction engine, hardware-backed Keystore AEAD encryption, strict SSRF defenses, zero telemetry, and deep audio DSP control.
 
 ---
 
-## Screenshots
+## 🛡️ Security & Privacy Architecture
 
-| Home & Quick Picks | Now Playing (`Opus 153 kbps`) | 5-Band Equalizer | Pitch & Speed Studio |
-| :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/home.png" width="190" alt="Home" /> | <img src="docs/screenshots/now-playing.png" width="190" alt="Now Playing" /> | <img src="docs/screenshots/equalizer.png" width="190" alt="Equalizer" /> | <img src="docs/screenshots/pitch-speed.png" width="190" alt="Pitch & Speed Studio" /> |
+The app is engineered around defensive threat modeling to ensure zero identity leakage and strict isolation from third-party tracking:
 
-| Normalization & Crossfade | Drag-and-Drop Queue | Offline Library | Instant Search |
-| :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/dsp-crossfade.png" width="190" alt="DSP & Crossfade" /> | <img src="docs/screenshots/queue.png" width="190" alt="Queue" /> | <img src="docs/screenshots/library.png" width="190" alt="Offline Library" /> | <img src="docs/screenshots/search.png" width="190" alt="Search" /> |
+1. **Hardware-Backed Keystore AEAD Encryption**:
+   - Local playlists, liked tracks, listening history, and player state are encrypted at rest using AES-256-GCM via the Android Keystore.
+   - Each data store binds unique Additional Authenticated Data (`AAD`) to prevent cross-database splicing attacks.
+   - Atomic file writes via `SafeAtomicFile` protect against corruption during unexpected app termination.
 
----
+2. **Network SSRF & DNS Rebinding Defenses**:
+   - All network traffic routes through centralized `SecureHttp` clients configured with strict `UrlPolicy` scope allowlists.
+   - Custom `SafeDns` resolves IP addresses prior to connection and strictly drops:
+     - Loopback (`127.0.0.0/8`, `::1`)
+     - Private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+     - Carrier-Grade NAT (`100.64.0.0/10`)
+     - Link-Local and multicast (`169.254.0.0/16`, `224.0.0.0/4`, `fe80::/10`)
+     - Benchmark and documentation ranges (`198.18.0.0/15`, `192.0.2.0/24`)
+     - IPv4-mapped IPv6 representations (`::ffff:0:0/96`).
 
-## System & Security Architecture
+3. **IPC & Controller Authorization**:
+   - `MusicPlayerService` enforces caller package verification via `PackageValidator`.
+   - Distinguishes trusted system controllers (System UI lockscreen media controls, Android Auto) from third-party applications, rejecting unauthorized background control commands.
 
-```mermaid
-flowchart TB
-    UI[Jetpack Compose UI - Material 3]
-    PM[MusicPlayerManager and MusicPlayerService]
-    DSP[Media3 ExoPlayer - SonicAudioProcessor - 5-Band EQ]
-    RES[StreamResolver - ResolverChain - OfficialVideoMatcher]
-    NET[SecureHttp - UrlPolicy - SafeDns]
-    SEC[LocalCrypto AES-256-GCM - SafeAtomicFile]
+4. **Cryptographically Signed Remote Configuration**:
+   - Dynamic client version updates are authenticated with Ed25519 digital signatures.
+   - Replay and rollback protection rejects configurations with timestamps older than active parameters or exceeding a 30-day forward drift.
+   - Payloads are strictly capped at 16 KB to protect against heap exhaustion.
 
-    UI --> PM
-    PM --> DSP
-    PM --> RES
-    RES --> NET
-    PM --> SEC
-    UI --> SEC
-```
+5. **Diagnostic & Logging Sanitization**:
+   - `DiagnosticSanitizer` scrubs logcat outputs, crash traces, and UI diagnostics of session tokens, `visitorData`, authorization headers, and query parameters (`sig`, `lsig`, `pot`).
+   - Release builds are non-debuggable with ProGuard logging rule stripping and R8 full-mode optimization.
 
----
+6. **Backup & Data Extraction Lockdown**:
+   - `data_extraction_rules.xml` excludes app storage, databases, and preferences from ADB backups and cloud migration agents, keeping listening data strictly on-device.
 
-## At-a-Glance Highlights
-
-| Area | What's Implemented | Key Classes |
-| :--- | :--- | :--- |
-| **Encryption at Rest** | Hardware-backed Keystore `AES-256-GCM` with per-store `AAD` binding & atomic writes | `LocalCrypto`, `SafeAtomicFile` |
-| **Network Hardening** | Strict `UrlPolicy` allowlists + `SafeDns` blocking private/loopback/CGNAT/IPv6-mapped IPs | `SecureHttp`, `UrlPolicy`, `SafeDns` |
-| **IPC & Config Trust** | MediaSession caller verification + Ed25519-signed config updates with replay protection | `PackageValidator`, `DiagnosticSanitizer` |
-| **Audio DSP Studio** | 5-band EQ (`60Hz`–`14kHz`), Bass Boost, 3D Virtualizer, Pitch (`±6 st`) & Speed (`0.5x`–`2.0x`) | `EqualizerSheet`, `PitchSpeedStudioDialog` |
-| **Playback & Lyrics** | Decoupled scrubbing, LRC karaoke lyrics, fade transitions, sleep timer, MediaRouter2 output switcher | `LyricsPanel`, `SleepTimerSheet` |
-| **Offline & SAF Export** | Zero-permission `CreateDocument` export with 6-layer magic-byte & sandbox validation | `DownloadManager` |
-| **Video Parity Mode** | Strict official-video matching (`H.264` > `VP9` > `AV1`) paired with Opus 160 kbps audio | `OfficialVideoMatcher`, `VideoCodecPolicy` |
+7. **Zero-Permission Secure Audio Export (SAF)**:
+   - Export downloaded tracks directly to device shared storage (`Music/`, `Downloads/`) via Android's Storage Access Framework with zero broad storage permissions.
+   - Enforces a 6-layer defense pipeline: deep 64-byte container magic number verification (Opus `OggS`+`OpusHead`, AAC `ftyp` brands), instant blocking of ELF, APK/ZIP, PE executables, shell scripts, and HTML injection, filename sanitization (Unicode Bidi RTLO stripping, DOS device name protection, extension lock), scheme and DocumentsProvider authority verification, canonical sandbox containment checks, 150 MB safety cap, 32 KB chunked streaming with POSIX `fsync()`, byte-for-byte count verification, and atomic rollback on error.
 
 ---
 
-## Stream Resolution & Secure Export Pipelines
+## ✨ Features (v7.57)
 
-```mermaid
-flowchart LR
-    A[Track Request] --> B[ResolverChain Opus or AAC or HLS]
-    B --> C{Codec Supported?}
-    C -- Yes --> D[Media3 ExoPlayer -14 LUFS + DSP]
-    C -- Opus Error --> E[Auto-Retry AAC]
-    E --> D
+### Playback & DSP Audio Engine
+- **Decoupled Scrubbing & Haptics**: Seekbar decouples continuous drag from audio stream requests to eliminate network jitter; displays live scrub time and delta pills (`+0:15s`), accompanied by gentle haptic ticks on minute crossings.
+- **Synchronized Karaoke Lyrics**: Millisecond-precision LRC parsing via LRCLIB with search fallback; active lines feature dynamic font scaling (`1.04f`) and opacity emphasis, auto-scroll centering, and interactive tap-to-seek.
+- **Optimized 5-Band Equalizer**: Interactive frequency sliders (60Hz, 230Hz, 910Hz, 3.6kHz, 14kHz), customizable presets, rotary Bass Boost (0–100%), and 3D Virtualizer (0–100%). Drag gestures update hardware DSP in real-time with zero audio pops, debouncing disk writes until drag completion (`onValueChangeFinished`), with tactile snaps at unity gain (`0 dB`) and a dedicated header "Reset Flat" button.
+- **Pitch & Speed Studio**: Variable playback speed (0.5x to 2.0x) and independent semitone pitch shifting (-6 to +6 semitones) powered by Media3's `SonicAudioProcessor`, featuring tactile snap at 1.0x/0 st and persistent audio parameters across track advancements.
+- **Volume Normalization (Sound Check)**: Integrated `LoudnessEnhancer` audio effect normalizes perceived loudness differences across tracks.
+- **Fade Transitions**: Configurable fade between tracks (Off, 3s, 5s, 8s, 12s) — the outgoing track fades down, the next fades in at its own normalized loudness (not an overlapping crossfade). The next track's first ~25 s are pre-buffered into the audio cache so track changes start almost instantly. 250ms micro-fades on manual skip eliminate digital clicks.
+- **Sleep Timer with Fade-Out**: Duration presets (5m to 120m), "End of Track" pausing, and gentle 3-second volume fade-out.
+- **Output Switcher (Cast / MediaRouter2)**: Seamless routing to Bluetooth, Google Cast, and system audio endpoints using `MediaRouter2.showSystemOutputSwitcher()` on Android 14+/15/17, System UI panel on Android 11–13, and in-app fallback.
 
-    F[Offline Export SAF] --> G[Magic-Byte Check]
-    G --> H[RTLO Filename and Authority Check]
-    H --> I[32 KB Chunked Write + fsync + Rollback]
-```
+### Official Music Video Mode (v7.57)
+- **Strict Official Video Matching (`OfficialVideoMatcher`)**: Uses YouTube Music metadata (`MUSIC_VIDEO_TYPE_OMV` / `counterpart`), verified artist/VEVO channels, whole-word variant/lyric/cover filtering, asymmetric official-video duration windows, per-candidate rejection logging, and a persistent 200-entry `ExtractorPrefs` lookup cache.
+- **Audio-Parity Video Streaming (`MergingMediaSource` + `VideoCodecPolicy`)**: Pairs `1080p`/`720p`/`480p`/`360p` hardware-decodable video (`H.264/AVC1` > `VP9` > `AV1`) with **Opus 160 kbps** non-DRC audio and identical `-14 LUFS` loudness normalization, with `VISIONOS_HLS` and progressive MP4 fallbacks.
+- **Edge-to-Edge Fullscreen & Gestures**: Root-window landscape fullscreen with display-cutout support, **Fit / Fill** + pinch-to-zoom, symmetric **10s** seek controls, double-tap `±10s`, live quality switching, and race-safe rapid **Song ↔ Video** toggling.
 
----
+### Queue & Library Management
+- **Fluid Floating Drag-and-Drop Queue**: Grab the handle and the row lifts under your finger (haptic pick-up, slight scale and shadow) and tracks it exactly; rows slide out of the way smoothly, the list auto-scrolls near the edges, and the row settles softly into its slot on release. The handle takes priority over list scrolling and row taps.
+- **Playlist-Bounded Shuffle & Repeat**: True 0ms-gap `Player.REPEAT_MODE_ONE`, and clean shuffle that restores original playlist order when toggled off with zero external queue pollution.
+- **Infinite Autoplay & Quick Actions**: Extends queue when approaching completion; swipe right to "Play next", swipe left to "Add to queue".
+- **Offline Library Search & Active Downloads**: Instant in-memory search filter with zero network calls, plus live active download cards with spinning progress indicators.
+- **Hardened Backup & Restore v2**: Authenticated v2 envelope with SHA-256 cryptographic content digest, 15 MB streaming guardrail, pre-parse JSON magic header verification, deep field sanitization (Unicode Bidi RTLO stripping, string length clamping, thumbnail domain filtering, absolute path stripping), and interactive user choice (Merge vs. Clean Replace) via Storage Access Framework.
+- **Secure Audio Export (SAF)**: Export downloaded tracks to device storage with zero broad permissions via system file picker (`CreateDocument`), accessible via the three-dot menu on any downloaded song.
+- **Lockscreen & Notification Controls**: Custom MediaSession command buttons for Favorite/Like and Repeat mode toggling from the system lockscreen and notification card.
 
-## Deep Dive (Click to Expand)
-
-<details>
-<summary><strong>1. Security & Privacy Architecture (6 Defense Layers)</strong></summary>
-
-- **Keystore AES-256-GCM AEAD Storage:** Playlists, liked tracks, listening history, and player state are encrypted at rest with unique Additional Authenticated Data (`AAD`) to prevent cross-store splicing, backed by atomic writes (`SafeAtomicFile`).
-- **SSRF & DNS Rebinding Defense (`SafeDns`):** Resolves IPs before connecting and drops loopback (`127.0.0.0/8`, `::1`), private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), Carrier-Grade NAT (`100.64.0.0/10`), link-local/multicast (`169.254.0.0/16`, `224.0.0.0/4`, `fe80::/10`), benchmark/documentation ranges, and IPv4-mapped IPv6 (`::ffff:0:0/96`).
-- **IPC Authorization (`PackageValidator`):** Distinguishes trusted system controllers (System UI lockscreen, Android Auto) from unauthorized third-party apps before dispatching MediaSession commands.
-- **Ed25519 Signed Remote Config:** Verifies digital signatures, enforces a 30-day forward-drift / anti-rollback timestamp window, and caps payloads at 16 KB.
-- **Diagnostic Scrubbing & Backup Lockdown:** `DiagnosticSanitizer` strips tokens, `visitorData`, auth headers, and query parameters (`sig`, `lsig`, `pot`); `data_extraction_rules.xml` blocks ADB/cloud backups; R8 full-mode strips release logs.
-- **Zero-Permission SAF Audio Export:** Verifies 64-byte container headers, blocks ELF/ZIP/PE/HTML payloads, sanitizes Unicode Bidi RTLO filenames, verifies `DocumentsProvider` authority and canonical sandbox containment, enforces a 150 MB cap, streams in 32 KB chunks with POSIX `fsync()`, and rolls back on byte-count mismatch.
-
-</details>
-
-<details>
-<summary><strong>2. Audio DSP, Lyrics & Queue Capabilities</strong></summary>
-
-- **Audio Fidelity:** Skips DRC-compressed and dubbed tracks, isolates cache keys per format, forces highest HLS audio rendition on fallback, and automatically retries AAC if Opus fails.
-- **Equalizer & Pitch/Speed Studio:** Real-time 5-band EQ (`60Hz`, `230Hz`, `910Hz`, `3.6kHz`, `14kHz`), Bass Boost, 3D Virtualizer, unity-gain (`0 dB`) tactile snaps, debounced persistence, and independent speed (`0.5x`–`2.0x`) + pitch (`-6` to `+6` semitones) via `SonicAudioProcessor`.
-- **Lyrics & Transitions:** Millisecond-precision LRC karaoke lyrics via LRCLIB with tap-to-seek; configurable fade transitions (Off, `3s`–`12s`) with ~25s pre-buffering and `250ms` skip micro-fades; sleep timer with `3s` fade-out.
-- **Queue & Backup v2:** Floating drag-and-drop queue reordering with edge auto-scroll, swipe-to-queue actions, playlist-bounded shuffle/repeat, zero-network offline search, and SHA-256 authenticated JSON backup/restore via SAF.
-
-</details>
-
-<details>
-<summary><strong>3. Official Music Video Mode</strong></summary>
-
-- **Strict Matching (`OfficialVideoMatcher`):** Filters remix/live/cover variants with whole-word checks, validates verified artist/label channels and asymmetric duration windows, and caches results in a 200-entry `ExtractorPrefs` LRU.
-- **Audio-Parity Streaming:** Combines `1080p`–`360p` video (`H.264/AVC1` > `VP9` > `AV1`) with Opus 160 kbps non-DRC audio via `MergingMediaSource` at `-14 LUFS`, supporting landscape fullscreen, Fit/Fill pinch-to-zoom, and double-tap `±10s` seek.
-
-</details>
+### UI & Motion Architecture
+- **Single-Sheet Morphing Architecture**: The player sheet follows vertical drags 1:1, smoothly morphing the MiniPlayer into the FullPlayer with dynamic corner radius interpolation.
+- **Animated Liquid Mesh Backdrop**: Apple Music-inspired fluid canvas extracting dominant and complementary color accents from album artwork.
+- **Modular Component Architecture**: Decoupled player components (`LyricsPanel.kt`, `QueuePanel.kt`, `AnimatedLiquidArtworkBackground.kt`, `PitchSpeedStudioDialog.kt`, `EqualizerSheet.kt`, `SleepTimerSheet.kt`).
+- **Android Hierarchical Back Navigation**: "Press back again to exit" with 2-second confirmation window to prevent accidental exits.
 
 ---
 
-## Tech Stack & Build
+## 🛠️ Tech Stack & Dependencies
 
-- **Stack:** Kotlin `2.0.0` · Jetpack Compose (BOM `2024.06.00`, Material 3) · AndroidX Media3 `1.3.1` · OkHttp `4.12.0` · Coil `2.7.0` · Gson `2.11.0` · BouncyCastle `1.78.1` · AGP `8.4.2` · JUnit `4.13.2` (`149` unit tests)
+- **Language**: Kotlin 2.0.0
+- **UI Framework**: Jetpack Compose (Material 3)
+- **Audio Engine**: AndroidX Media3 1.3.1 (ExoPlayer, HLS, OkHttp DataSource, Session)
+- **Image Loading**: Coil 2.6.0
+- **Cryptography**: BouncyCastle (`bcprov-jdk18on:1.78.1`), Android Keystore (AES-256-GCM)
+- **Networking**: OkHttp 4.12.0
+- **JSON Serialization**: Gson 2.10.1
 
+---
+
+## 🔨 Building the Project
+
+### Building in Google Colab
+1. Upload `ytmusic-android-v7-57-final.zip` to your Colab session.
+2. Run the provided builder script to compile with R8 minification and sign with your release key.
+
+### Building Locally via Gradle
+Ensure you have Android SDK 34+ installed. Run:
 ```bash
-# Run all 149 unit tests
-./gradlew testDebugUnitTest
-
-# Assemble debug APK
-./gradlew assembleDebug
+# Run the 100 unit tests
+./gradlew testReleaseUnitTest
 
 # Assemble signed release APK
 export YT_KEYSTORE_PATH="/path/to/keystore.jks"
 export YT_KEYSTORE_PASSWORD="your_password"
 export YT_KEY_ALIAS="your_alias"
 export YT_KEY_PASSWORD="your_key_password"
+
 ./gradlew assembleRelease
 ```
+The output APK is generated at `app/build/outputs/apk/release/app-release.apk` (~2.2 MB).
 
-## License
+---
 
-Licensed under the MIT License — see [LICENSE](LICENSE) for details.
+## 📄 License
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+---
+
+## 🔊 Audio Fidelity Notes (v7.41)
+
+- Format picker skips DRC (dynamic-range-compressed) variants and non-default/dubbed audio tracks, and ranks by codec then average bitrate.
+- Audio cache keys include the format, so Opus/AAC/HLS bytes of the same song never mix.
+- HLS fallback forces the highest audio rendition.
+- If the device cannot decode Opus, the track is retried as AAC automatically.
+- Search keeps YouTube Music's own result order (user uploads are only moved to the bottom).
+- Thumbnails fall back from `maxresdefault` to `sddefault`/`hqdefault` when the large image does not exist.
+
+## v7.53 – Official video work (in progress)
+- **Step 5:** Official-video matching moved to `OfficialVideoMatcher` (pure Kotlin, unit-tested in
+  `OfficialVideoMatcherTest`). Fixes: titles like `Song - From "Movie"` / `- Remastered 2011` no longer
+  block official videos; remix/live/part variants rejected on both sides; label channels (T-Series, Sony)
+  accepted when duration matches; untyped YT Music results accepted under strict checks; searches use the
+  cleaned title.

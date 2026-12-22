@@ -12,7 +12,6 @@ object ExtractorPrefs {
     private const val TAG = "ExtractorPrefs"
     private const val PREFS_NAME = "extractor_prefs"
     private const val AAD_VISITOR_DATA = "visitor_data"
-    private const val AAD_YT_COOKIE = "yt_cookie"
 
     // Default constants - known working baselines
     const val DEFAULT_VISIONOS_VERSION = "1.02"
@@ -28,9 +27,6 @@ object ExtractorPrefs {
     private const val KEY_MIGRATION_V724 = "migration_v724_applied"
     private const val KEY_LAST_CONFIG_TS = "last_config_ts"
     private const val KEY_LYRICS_LOOKUP_ENABLED = "lyrics_lookup_enabled"
-    private const val KEY_YT_COOKIE = "yt_session_cookie"
-    private const val KEY_YT_COOKIE_EXPIRED = "yt_cookie_expired"
-    private val cookieLock = Any()
     private const val KEY_OFFICIAL_VIDEO_MAP = "official_video_id_map"
 
     private var prefs: SharedPreferences? = null
@@ -38,7 +34,6 @@ object ExtractorPrefs {
     // In-memory fallbacks when hardware crypto is temporarily unavailable
     @Volatile private var inMemoryVisitorData: String? = null
     @Volatile private var inMemoryVrVisitorData: String? = null
-    @Volatile private var inMemoryYoutubeCookie: String? = null
 
     fun init(context: Context) {
         if (prefs == null) {
@@ -76,19 +71,19 @@ object ExtractorPrefs {
                 raw.toByteArray(Charsets.UTF_8)
             }
         }
-        val decrypted = LocalCrypto.decryptOrMigrate(bytes, AAD_VISITOR_DATA)
-        if (decrypted != null) {
-            val hasEncHeader = bytes.size >= 4 && bytes[0] == 'E'.code.toByte() && bytes[1] == 'N'.code.toByte() && bytes[2] == 'C'.code.toByte() && (bytes[3] == '1'.code.toByte() || bytes[3] == '2'.code.toByte())
-            if (!hasEncHeader) {
-                try {
-                    val enc = LocalCrypto.encrypt(decrypted, AAD_VISITOR_DATA)
-                    val b64 = java.util.Base64.getEncoder().encodeToString(enc)
-                    prefs?.edit()?.putString(key, b64)?.apply()
-                } catch (_: Exception) {}
+        return when (val dec = LocalCrypto.decryptResult(bytes, AAD_VISITOR_DATA)) {
+            is DecryptResult.Success -> {
+                if (dec.needsReencrypt) {
+                    try {
+                        val enc = LocalCrypto.encrypt(dec.plainText, AAD_VISITOR_DATA)
+                        val b64 = java.util.Base64.getEncoder().encodeToString(enc)
+                        prefs?.edit()?.putString(key, b64)?.apply()
+                    } catch (_: Exception) {}
+                }
+                dec.plainText
             }
-            return decrypted
+            is DecryptResult.KeyUnavailable, is DecryptResult.Corrupt, DecryptResult.Empty -> inMemoryFallback
         }
-        return inMemoryFallback
     }
 
     private fun saveEncryptedPref(key: String, token: String, setInMemory: (String) -> Unit) {
@@ -158,10 +153,11 @@ object ExtractorPrefs {
     }
 
     fun resetToDefaults() {
-        clearYoutubeCookie()
         val savedVisitor = getVisitorData()
         val savedVrVisitor = getAndroidVrVisitorData()
+        val savedLyricsEnabled = isLyricsLookupEnabled()
         prefs?.edit()?.clear()?.apply()
+        setLyricsLookupEnabled(savedLyricsEnabled)
         if (!savedVisitor.isNullOrBlank()) {
             setVisitorData(savedVisitor)
         }
@@ -181,44 +177,6 @@ object ExtractorPrefs {
 
     fun setLyricsLookupEnabled(enabled: Boolean) {
         prefs?.edit()?.putBoolean(KEY_LYRICS_LOOKUP_ENABLED, enabled)?.apply()
-    }
-
-    fun getYoutubeCookie(): String? = synchronized(cookieLock) {
-        val raw = prefs?.getString(KEY_YT_COOKIE, null)?.takeIf { it.isNotBlank() }
-            ?: return inMemoryYoutubeCookie?.takeIf { it.isNotBlank() }
-        val bytes = try {
-            java.util.Base64.getDecoder().decode(raw)
-        } catch (_: Exception) {
-            return inMemoryYoutubeCookie?.takeIf { it.isNotBlank() }
-        }
-        val hasEncHeader = bytes.size >= 4 && bytes[0] == 'E'.code.toByte() && bytes[1] == 'N'.code.toByte() &&
-            bytes[2] == 'C'.code.toByte() && (bytes[3] == '1'.code.toByte() || bytes[3] == '2'.code.toByte())
-        if (!hasEncHeader) return null
-        LocalCrypto.decryptOrMigrate(bytes, AAD_YT_COOKIE)?.takeIf { it.isNotBlank() }
-            ?: inMemoryYoutubeCookie?.takeIf { it.isNotBlank() }
-    }
-
-    fun setYoutubeCookie(cookie: String) = synchronized(cookieLock) {
-        inMemoryYoutubeCookie = cookie
-        prefs?.edit()?.putBoolean(KEY_YT_COOKIE_EXPIRED, false)?.apply()
-        try {
-            val enc = LocalCrypto.encrypt(cookie, AAD_YT_COOKIE)
-            val b64 = java.util.Base64.getEncoder().encodeToString(enc)
-            prefs?.edit()?.putString(KEY_YT_COOKIE, b64)?.apply()
-        } catch (_: Throwable) {}
-    }
-
-    fun clearYoutubeCookie() = synchronized(cookieLock) {
-        inMemoryYoutubeCookie = null
-        prefs?.edit()?.remove(KEY_YT_COOKIE)?.remove(KEY_YT_COOKIE_EXPIRED)?.apply()
-    }
-
-    fun hasYoutubeCookie(): Boolean = !getYoutubeCookie().isNullOrBlank()
-
-    fun isYoutubeCookieExpired(): Boolean = prefs?.getBoolean(KEY_YT_COOKIE_EXPIRED, false) ?: false
-
-    fun markYoutubeCookieExpired(expired: Boolean) {
-        prefs?.edit()?.putBoolean(KEY_YT_COOKIE_EXPIRED, expired)?.apply()
     }
 
     private val validVideoIdRegex = Regex("^[A-Za-z0-9_-]{11}$")
@@ -246,8 +204,8 @@ object ExtractorPrefs {
     fun getCachedMusicVideoId(songId: String, songDurationSec: Long = 0L): String? {
         if (!validVideoIdRegex.matches(songId)) return null
         ensureVideoCacheMigrated()
-        val raw = prefs?.getString(KEY_OFFICIAL_VIDEO_MAP, null) ?: return null
         synchronized(videoMapLock) {
+            val raw = prefs?.getString(KEY_OFFICIAL_VIDEO_MAP, null) ?: return null
             return try {
                 val rootObj = com.google.gson.JsonParser.parseString(raw).asJsonObject
                 val el = rootObj.get(songId) ?: return null

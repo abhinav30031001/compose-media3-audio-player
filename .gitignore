@@ -9,5 +9,3 @@ app/build/
 .idea/
 *.iml
 .DS_Store
-*.apk
-*.aab

@@ -64,6 +64,18 @@ object PanelGesture {
      * [progress] 0 = closed, 1 = fully open. [velocityY] in px/s (negative = moving up).
      * A quick flick wins over position; otherwise it settles to whichever end is closer.
      */
+    /**
+     * v7.66: a critically damped spring can still overshoot when released with a strong velocity close
+     * to the end; the overshoot gets clipped (0..1) and shows up as a hard stop / jitter. This caps the
+     * launch velocity toward [target] to what the spring can absorb without overshooting.
+     */
+    fun safeSpringVelocity(from: Float, target: Float, velocity: Float, stiffness: Float): Float {
+        val sign = if (target >= from) 1f else -1f
+        val toward = velocity * sign
+        val maxToward = kotlin.math.sqrt(stiffness) * abs(target - from) * 0.9f
+        return if (toward > maxToward) maxToward * sign else velocity
+    }
+
     fun settleExpanded(progress: Float, velocityY: Float, flingVelocity: Float): Boolean = when {
         velocityY <= -flingVelocity -> true
         velocityY >= flingVelocity -> false

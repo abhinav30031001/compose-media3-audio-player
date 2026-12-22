@@ -30,8 +30,6 @@ class ResolverChain(
         private const val TAG = "ResolverChain"
     }
 
-    @Volatile var lastFailureReason: String? = null
-
     // Bounded in-memory per-video failed tier tracking (max 100 recent videos)
     private val videoFailedTiers = object : LinkedHashMap<String, MutableSet<String>>(100, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MutableSet<String>>?): Boolean {
@@ -61,16 +59,13 @@ class ResolverChain(
         progressiveOnly: Boolean = false,
         recordBreaker: Boolean = true,
         skipVideoMemory: Boolean = false,
-        forceFreshPlayer: Boolean = false,
-        excludedTierIds: Set<String> = emptySet()
+        forceFreshPlayer: Boolean = false
     ): Resolved? {
-        lastFailureReason = null
-        val baseResolvers = if (progressiveOnly) {
+        val candidateResolvers = if (progressiveOnly) {
             resolvers.filter { it.isProgressive }
         } else {
             resolvers
         }
-        val candidateResolvers = if (excludedTierIds.isEmpty()) baseResolvers else baseResolvers.filter { it.id !in excludedTierIds }
 
         if (candidateResolvers.isEmpty()) {
             Log.w(TAG, "No candidate resolvers available for progressiveOnly=$progressiveOnly")
@@ -106,7 +101,6 @@ class ResolverChain(
 
                 is PlayerQueryResult.VideoSpecific -> {
                     Log.w(TAG, "Shared player video-specific unplayable for $videoId: ${playerResult.reason}")
-                    lastFailureReason = playerResult.reason
                     DiagnosticLogger.log("shared_player", "VIDEO_SPECIFIC", "Shared player unplayable: ${playerResult.reason}")
                     if (candidateResolvers.none { !it.requiresSharedPlayer }) {
                         return null
@@ -116,7 +110,8 @@ class ResolverChain(
                 is PlayerQueryResult.TierWide -> {
                     Log.w(TAG, "Tier-wide failure during shared player fetch for $videoId: ${playerResult.reason}")
                     if (recordBreaker) {
-                        candidateResolvers.filter { it.requiresSharedPlayer }.forEach { circuitBreaker.recordFailure(it.id) }
+                        // Record failure on each eligible shared resolver (already-OPEN tiers aren't double-penalized)
+                        eligibleSharedResolvers.forEach { circuitBreaker.recordFailure(it.id) }
                         VisionOsPlayerClient.recordTierWideFailure()
                     }
                     DiagnosticLogger.log("shared_player", "TIER_WIDE_FAIL", "Player API TierWide failure: ${playerResult.reason}")
@@ -139,15 +134,8 @@ class ResolverChain(
         val attemptedTiers = mutableSetOf<String>()
         var encounteredVideoSpecific = false
 
-        val isLoginRequired = (lastFailureReason ?: "").contains("LOGIN_REQUIRED", ignoreCase = true)
-
         for (resolver in candidateResolvers) {
             val tierId = resolver.id
-
-            // Strict privacy gate: authenticated Tier 3 ONLY runs when shared player failed with LOGIN_REQUIRED
-            if (tierId == WebSafariAuthHlsResolver.TIER_ID && !isLoginRequired) {
-                continue
-            }
 
             // If resolver requires shared player but shared player fetch failed/skipped, skip it
             if (resolver.requiresSharedPlayer && sharedPlayerSuccess == null) {
@@ -276,7 +264,6 @@ class ResolverChain(
             val eligibleTiers = candidateResolvers
                 .map { it.id }
                 .filter { tierId ->
-                    tierId != WebSafariAuthHlsResolver.TIER_ID &&
                     !attemptedTiers.contains(tierId) &&
                     (!skipFailed || skipVideoMemory || !synchronized(videoFailedTiers) { failedForVideo.contains(tierId) })
                 }
@@ -373,8 +360,7 @@ object DefaultResolverChain {
     val instance = ResolverChain(
         resolvers = listOf(
             VisionOsProgressiveResolver,
-            VisionOsHlsResolver,
-            WebSafariAuthHlsResolver
+            VisionOsHlsResolver
         )
     )
 }

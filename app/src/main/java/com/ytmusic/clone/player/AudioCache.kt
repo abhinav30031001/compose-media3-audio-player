@@ -22,12 +22,22 @@ object AudioCache {
         val cacheDir = File(context.applicationContext.cacheDir, "media3_audio_cache")
         if (!cacheDir.exists()) cacheDir.mkdirs()
 
-        val dbProvider = StandaloneDatabaseProvider(context.applicationContext)
-        databaseProvider = dbProvider
-        val evictor = LeastRecentlyUsedCacheEvictor(CACHE_SIZE)
-        val cache = SimpleCache(cacheDir, evictor, dbProvider)
-        simpleCache = cache
-        return cache
+        return try {
+            val dbProvider = StandaloneDatabaseProvider(context.applicationContext)
+            databaseProvider = dbProvider
+            val evictor = LeastRecentlyUsedCacheEvictor(CACHE_SIZE)
+            SimpleCache(cacheDir, evictor, dbProvider).also { simpleCache = it }
+        } catch (e: Exception) {
+            android.util.Log.w("AudioCache", "SimpleCache init failed (${e.javaClass.simpleName}), resetting cache")
+            runCatching { databaseProvider?.close() }
+            databaseProvider = null
+            runCatching { cacheDir.deleteRecursively() }
+            cacheDir.mkdirs()
+            val dbProvider = StandaloneDatabaseProvider(context.applicationContext)
+            databaseProvider = dbProvider
+            val evictor = LeastRecentlyUsedCacheEvictor(CACHE_SIZE)
+            SimpleCache(cacheDir, evictor, dbProvider).also { simpleCache = it }
+        }
     }
 
     @Synchronized

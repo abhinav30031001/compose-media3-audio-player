@@ -77,7 +77,7 @@ fun StorageManagerDialog(onDismiss: () -> Unit) {
 
     var streamCacheBytes by remember { mutableLongStateOf(StorageUtils.getStreamCacheSizeBytes(context)) }
     var imageCacheBytes by remember { mutableLongStateOf(StorageUtils.getImageCacheSizeBytes(context)) }
-    val downloadBytes = remember(downloadedSongs) { DownloadManager.getTotalDownloadedBytes(context) }
+    val downloadBytes by DownloadManager.totalDownloadedBytes.collectAsState()
 
     var showClearDownloadsConfirm by remember { mutableStateOf(false) }
 
@@ -310,10 +310,14 @@ fun StorageManagerDialog(onDismiss: () -> Unit) {
             text = { Text("This will remove all ${downloadedSongs.size} offline audio files from your device. Your liked tracks and playlists will not be affected.") },
             confirmButton = {
                 TextButton(onClick = {
-                    DownloadManager.clearAllDownloads(context)
-                    refreshSizes()
                     showClearDownloadsConfirm = false
-                    Toast.makeText(context, "All downloads deleted", Toast.LENGTH_SHORT).show()
+                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        DownloadManager.clearAllDownloads(context)
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            refreshSizes()
+                            Toast.makeText(context, "All downloads deleted", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }) {
                     Text("Delete All", color = YtPrimaryRed, fontWeight = FontWeight.Bold)
                 }

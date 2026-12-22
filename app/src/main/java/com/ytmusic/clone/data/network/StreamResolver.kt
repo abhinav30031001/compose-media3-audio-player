@@ -229,14 +229,6 @@ internal object VisionOsPlayerClient {
             httpClient.newCall(request).execute().use { res ->
                 val code = res.code
                 if (code == 403 || code == 429) {
-                    if (retryDepth < 1) {
-                        ExtractorPrefs.clearVisitorData()
-                        inMemoryVisitorData = null
-                        val freshVisitor = getOrFetchVisitorData(forceRefresh = true)
-                        if (!freshVisitor.isNullOrBlank() && freshVisitor != visitorData) {
-                            return queryPlayer(videoId, freshVisitor, retryDepth + 1)
-                        }
-                    }
                     recordTierWideFailure()
                     return PlayerQueryResult.TierWide("Player HTTP $code")
                 }
@@ -425,12 +417,12 @@ object VisionOsProgressiveResolver : StreamResolver {
         val expectedBytes = (end - start + 1L).toInt()
 
         return try {
-            val req = YoutubeRequests.build(
-                url = streamUrl,
-                position = start,
-                length = expectedBytes.toLong(),
-                userAgent = VisionOsProfile.USER_AGENT
-            )
+            val req = Request.Builder()
+                .url(streamUrl)
+                .header("User-Agent", VisionOsProfile.USER_AGENT)
+                .header("Range", "bytes=$start-$end")
+                .get()
+                .build()
 
             VisionOsPlayerClient.httpClient.newCall(req).execute().use { response ->
                 val code = response.code
@@ -499,7 +491,7 @@ object VisionOsHlsResolver : StreamResolver {
             VisionOsPlayerClient.getPlayerResponse(videoId)
         }
 
-        val (root, _) = when (playerResult) {
+        val (root, resolvedCpn) = when (playerResult) {
             is PlayerQueryResult.Success -> Pair(playerResult.json, playerResult.cpn)
             is PlayerQueryResult.VideoSpecific -> return@withContext ResolveResult.VideoSpecific(playerResult.reason)
             is PlayerQueryResult.TierWide -> return@withContext ResolveResult.TierWide(playerResult.reason)
@@ -519,11 +511,17 @@ object VisionOsHlsResolver : StreamResolver {
         }
 
         val streamingData = root.getAsJsonObject("streamingData")
-            ?: return@withContext ResolveResult.VideoSpecific("No streamingData in player response")
-        val hlsManifestUrl = streamingData.get("hlsManifestUrl")?.asString?.takeIf { it.isNotBlank() }
-            ?: return@withContext ResolveResult.VideoSpecific("No hlsManifestUrl in player response")
-        if (!UrlPolicy.isAllowed(hlsManifestUrl, PolicyScope.STREAM)) {
-            return@withContext ResolveResult.VideoSpecific("Blocked HLS manifest URL violating STREAM policy")
+            ?: return@withContext ResolveResult.Transient("No streamingData in player response")
+        val rawHlsManifestUrl = streamingData.get("hlsManifestUrl")?.asString?.takeIf { it.isNotBlank() }
+            ?: return@withContext ResolveResult.Transient("No hlsManifestUrl in player response")
+        if (!UrlPolicy.isAllowed(rawHlsManifestUrl, PolicyScope.STREAM)) {
+            return@withContext ResolveResult.TierWide("Blocked HLS manifest URL violating STREAM policy")
+        }
+        val hlsManifestUrl = if (!resolvedCpn.isNullOrBlank() && !rawHlsManifestUrl.contains("cpn=")) {
+            val sep = if (rawHlsManifestUrl.contains("?")) "&" else "?"
+            "${rawHlsManifestUrl}${sep}cpn=$resolvedCpn"
+        } else {
+            rawHlsManifestUrl
         }
 
         val probeResult = probeHlsStream(hlsManifestUrl)
@@ -629,8 +627,9 @@ object VisionOsHlsResolver : StreamResolver {
                     return ResolveResult.TierWide("HLS segment HTTP $code")
                 }
                 val body = segRes.body ?: return ResolveResult.TierWide("Empty HLS segment body")
-                val bytesRead = body.byteStream().readBytes()
-                if (bytesRead.isNotEmpty()) {
+                val probeBuf = ByteArray(1024)
+                val bytesRead = body.byteStream().read(probeBuf)
+                if (bytesRead > 0) {
                     ResolveResult.Success(
                         Resolved.Hls(
                             url = hlsManifestUrl,
@@ -1219,257 +1218,6 @@ object VideoCodecPolicy {
             } catch (_: Exception) {
                 fam == "video/avc"
             }
-        }
-    }
-}
-
-
-/**
- * Tier 3: Independent iOS HLS Resolver (clientName = IOS, clientId = 5).
- * Used only when both visionOS Progressive and visionOS HLS fail.
- */
-object IosHlsResolver : StreamResolver {
-    const val TIER_ID = "ios_hls"
-    const val USER_AGENT = "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
-    override val id: String = TIER_ID
-    override val isProgressive: Boolean = false
-    override val requiresSharedPlayer: Boolean = false
-
-    override suspend fun resolve(
-        videoId: String,
-        sharedPlayerJson: JsonObject?,
-        cpn: String?
-    ): ResolveResult = withContext(Dispatchers.IO) {
-        try {
-            val payload = JsonObject().apply {
-                add("context", JsonObject().apply {
-                    add("client", JsonObject().apply {
-                        addProperty("clientName", "IOS")
-                        addProperty("clientVersion", "20.03.02")
-                        addProperty("deviceMake", "Apple")
-                        addProperty("deviceModel", "iPhone16,2")
-                        addProperty("osName", "iPhone")
-                        addProperty("osVersion", "18.2.0.22C152")
-                        addProperty("hl", VisionOsProfile.getDeviceHl())
-                        addProperty("gl", VisionOsProfile.getDeviceGl())
-                    })
-                })
-                addProperty("videoId", videoId)
-                addProperty("contentCheckOk", true)
-                addProperty("racyCheckOk", true)
-            }
-            val req = Request.Builder()
-                .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .header("User-Agent", USER_AGENT)
-                .header("X-YouTube-Client-Name", "5")
-                .header("X-YouTube-Client-Version", "20.03.02")
-                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-
-            val body = VisionOsPlayerClient.httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext ResolveResult.TierWide("iOS HTTP ${resp.code}")
-                }
-                resp.body?.string() ?: return@withContext ResolveResult.Transient("Empty iOS response")
-            }
-
-            val root = com.google.gson.JsonParser.parseString(body).asJsonObject
-            val playability = root.getAsJsonObject("playabilityStatus")
-            val status = playability?.get("status")?.asString
-            val reason = playability?.get("reason")?.asString ?: "Video unavailable"
-            if (status != "OK") {
-                return@withContext when (PlayabilityClassifier.classify(status, reason)) {
-                    PlayabilityClassifier.Kind.BOT_CHECK -> ResolveResult.TierWide("$status: $reason")
-                    PlayabilityClassifier.Kind.VIDEO_SPECIFIC -> ResolveResult.VideoSpecific("$status: $reason")
-                    PlayabilityClassifier.Kind.TIER_WIDE -> ResolveResult.TierWide("$status: $reason")
-                }
-            }
-
-            val hlsUrl = root.getAsJsonObject("streamingData")
-                ?.get("hlsManifestUrl")?.asString?.takeIf { it.isNotBlank() }
-                ?: return@withContext ResolveResult.VideoSpecific("No hlsManifestUrl in iOS response")
-            if (!UrlPolicy.isAllowed(hlsUrl, PolicyScope.STREAM)) {
-                return@withContext ResolveResult.VideoSpecific("Blocked iOS HLS URL")
-            }
-
-            val manifestReq = Request.Builder()
-                .url(hlsUrl)
-                .header("User-Agent", USER_AGENT)
-                .get()
-                .build()
-            val ok = VisionOsPlayerClient.httpClient.newCall(manifestReq).execute().use { r ->
-                r.code == 200 && (r.body?.string()?.contains("#EXTM3U") == true)
-            }
-            if (!ok) {
-                return@withContext ResolveResult.TierWide("iOS HLS manifest probe failed")
-            }
-
-            val loudnessDb = try {
-                root.getAsJsonObject("playerConfig")
-                    ?.getAsJsonObject("audioConfig")
-                    ?.get("loudnessDb")
-                    ?.asFloat
-            } catch (_: Exception) {
-                null
-            }
-
-            ResolveResult.Success(
-                Resolved.Hls(
-                    url = hlsUrl,
-                    format = "iOS HLS (AAC)",
-                    userAgent = USER_AGENT,
-                    tierId = id,
-                    loudnessDb = loudnessDb
-                )
-            )
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            ResolveResult.Transient(e.javaClass.simpleName)
-        }
-    }
-}
-
-
-/**
- * Tier 3: Authenticated Web Safari HLS Resolver (active when user signs in via Settings).
- * Resolves LOGIN_REQUIRED / bot-gated tracks using the user's encrypted YouTube cookies + SAPISIDHASH.
- */
-object WebSafariAuthHlsResolver : StreamResolver {
-    const val TIER_ID = "web_safari_auth_hls"
-    const val USER_AGENT =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15"
-    override val id: String = TIER_ID
-    override val isProgressive: Boolean = false
-    override val requiresSharedPlayer: Boolean = false
-
-    private fun extractCookieValue(cookie: String, name: String): String? {
-        return cookie.split(";")
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("$name=") }
-            ?.substringAfter("=")
-            ?.takeIf { it.isNotBlank() }
-    }
-
-    private fun buildSapisidHash(cookie: String, origin: String = "https://www.youtube.com"): String? {
-        val sapisid = extractCookieValue(cookie, "__Secure-3PAPISID")
-            ?: extractCookieValue(cookie, "SAPISID")
-            ?: return null
-        val ts = System.currentTimeMillis() / 1000L
-        val input = "$ts $sapisid $origin"
-        val digest = java.security.MessageDigest.getInstance("SHA-1")
-            .digest(input.toByteArray(Charsets.UTF_8))
-        val hex = digest.joinToString("") { "%02x".format(it) }
-        return "SAPISIDHASH ${ts}_${hex}"
-    }
-
-    override suspend fun resolve(
-        videoId: String,
-        sharedPlayerJson: JsonObject?,
-        cpn: String?
-    ): ResolveResult = withContext(Dispatchers.IO) {
-        val cookie = ExtractorPrefs.getYoutubeCookie()
-            ?: return@withContext ResolveResult.VideoSpecific("Sign in via Settings to play login-required tracks")
-
-        try {
-            val payload = JsonObject().apply {
-                add("context", JsonObject().apply {
-                    add("client", JsonObject().apply {
-                        addProperty("clientName", "WEB")
-                        addProperty("clientVersion", "2.20260114.08.00")
-                        addProperty("hl", VisionOsProfile.getDeviceHl())
-                        addProperty("gl", VisionOsProfile.getDeviceGl())
-                    })
-                })
-                addProperty("videoId", videoId)
-                addProperty("contentCheckOk", true)
-                addProperty("racyCheckOk", true)
-            }
-
-            val reqBuilder = Request.Builder()
-                .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .header("User-Agent", USER_AGENT)
-                .header("Cookie", cookie)
-                .header("Origin", "https://www.youtube.com")
-                .header("Referer", "https://www.youtube.com/watch?v=$videoId")
-                .header("X-YouTube-Client-Name", "1")
-                .header("X-YouTube-Client-Version", "2.20260114.08.00")
-                .header("X-Goog-AuthUser", "0")
-                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-
-            buildSapisidHash(cookie)?.let { reqBuilder.header("Authorization", it) }
-
-            val authClient = VisionOsPlayerClient.httpClient.newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
-            val body = authClient.newCall(reqBuilder.build()).execute().use { resp ->
-                when (resp.code) {
-                    in 300..399 -> return@withContext ResolveResult.TierWide("Auth challenge redirect (${resp.code})")
-                    401, 403 -> {
-                        ExtractorPrefs.markYoutubeCookieExpired(true)
-                        return@withContext ResolveResult.TierWide("Auth session expired (HTTP ${resp.code})")
-                    }
-                    429 -> return@withContext ResolveResult.TierWide("Auth rate limited (HTTP 429)")
-                    in 500..599 -> return@withContext ResolveResult.Transient("Auth server error (HTTP ${resp.code})")
-                    else -> if (!resp.isSuccessful) {
-                        return@withContext ResolveResult.Transient("Auth Web HTTP ${resp.code}")
-                    }
-                }
-                resp.body?.string() ?: return@withContext ResolveResult.Transient("Empty Auth Web response")
-            }
-
-            val root = com.google.gson.JsonParser.parseString(body).asJsonObject
-            val playability = root.getAsJsonObject("playabilityStatus")
-            val status = playability?.get("status")?.asString
-            val reason = playability?.get("reason")?.asString ?: "Video unavailable"
-            if (status != "OK") {
-                if (status == "LOGIN_REQUIRED") {
-                    ExtractorPrefs.markYoutubeCookieExpired(true)
-                    return@withContext ResolveResult.VideoSpecific("LOGIN_REQUIRED: Session expired")
-                }
-                return@withContext ResolveResult.VideoSpecific("$status: $reason")
-            }
-
-            val hlsUrl = root.getAsJsonObject("streamingData")
-                ?.get("hlsManifestUrl")?.asString?.takeIf { it.isNotBlank() }
-                ?: return@withContext ResolveResult.VideoSpecific("No hlsManifestUrl in Auth Web response")
-            if (!UrlPolicy.isAllowed(hlsUrl, PolicyScope.STREAM)) {
-                return@withContext ResolveResult.VideoSpecific("Blocked Auth Web HLS URL")
-            }
-
-            val manifestReq = Request.Builder()
-                .url(hlsUrl)
-                .header("User-Agent", USER_AGENT)
-                .get()
-                .build()
-            val ok = VisionOsPlayerClient.httpClient.newCall(manifestReq).execute().use { r ->
-                r.code == 200 && (r.body?.string()?.contains("#EXTM3U") == true)
-            }
-            if (!ok) {
-                return@withContext ResolveResult.TierWide("Auth Web HLS probe failed")
-            }
-
-            val loudnessDb = try {
-                root.getAsJsonObject("playerConfig")
-                    ?.getAsJsonObject("audioConfig")
-                    ?.get("loudnessDb")
-                    ?.asFloat
-            } catch (_: Exception) {
-                null
-            }
-
-            ResolveResult.Success(
-                Resolved.Hls(
-                    url = hlsUrl,
-                    format = "Auth HLS (AAC)",
-                    userAgent = USER_AGENT,
-                    tierId = id,
-                    loudnessDb = loudnessDb
-                )
-            )
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            ResolveResult.Transient(e.javaClass.simpleName)
         }
     }
 }

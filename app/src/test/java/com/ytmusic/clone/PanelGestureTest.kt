@@ -74,4 +74,13 @@ class PanelGestureTest {
         assertEquals(true, PanelGesture.settleExpanded(0.6f, 100f, 800f))
         assertEquals(false, PanelGesture.settleExpanded(0.4f, -100f, 800f))
     }
+
+    @Test fun strongFlingNearTheEndIsCappedSoSpringDoesNotOvershoot() {
+        // 0.05 away from the target with a huge velocity toward it -> capped
+        val v = PanelGesture.safeSpringVelocity(0.95f, 1f, 5f, 380f)
+        assertEquals(true, v < 5f && v > 0f)
+        // slow release stays untouched, and velocity away from the target is untouched
+        assertEquals(0.2f, PanelGesture.safeSpringVelocity(0.5f, 1f, 0.2f, 380f), 0.0001f)
+        assertEquals(-3f, PanelGesture.safeSpringVelocity(0.5f, 1f, -3f, 380f), 0.0001f)
+    }
 }

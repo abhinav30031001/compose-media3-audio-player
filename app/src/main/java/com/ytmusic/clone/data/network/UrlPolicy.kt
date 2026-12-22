@@ -10,6 +10,7 @@ enum class PolicyScope {
     LYRICS,  // lrclib.net (exact)
     CONFIG,  // raw.githubusercontent.com (exact)
     API,     // www.youtube.com, music.youtube.com, suggestqueries.google.com (exact)
+    UPDATE,  // GitHub Releases API & APK download hosts (exact)
     ALL      // Union of all verified allowed domains
 }
 
@@ -35,8 +36,16 @@ object UrlPolicy {
     private val LYRICS_EXACT = setOf("lrclib.net")
     private val LYRICS_SUFFIX = emptySet<String>()
 
-    private val ALL_EXACT = API_EXACT + CONFIG_EXACT + STREAM_EXACT + IMAGE_EXACT + LYRICS_EXACT
-    private val ALL_SUFFIX = API_SUFFIX + CONFIG_SUFFIX + STREAM_SUFFIX + IMAGE_SUFFIX + LYRICS_SUFFIX
+    private val UPDATE_EXACT = setOf(
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
+    private val UPDATE_SUFFIX = emptySet<String>()
+
+    private val ALL_EXACT = API_EXACT + CONFIG_EXACT + STREAM_EXACT + IMAGE_EXACT + LYRICS_EXACT + UPDATE_EXACT
+    private val ALL_SUFFIX = API_SUFFIX + CONFIG_SUFFIX + STREAM_SUFFIX + IMAGE_SUFFIX + LYRICS_SUFFIX + UPDATE_SUFFIX
 
     private val IP_REGEX = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
 
@@ -65,6 +74,7 @@ object UrlPolicy {
             PolicyScope.LYRICS -> Pair(LYRICS_EXACT, LYRICS_SUFFIX)
             PolicyScope.CONFIG -> Pair(CONFIG_EXACT, CONFIG_SUFFIX)
             PolicyScope.API -> Pair(API_EXACT, API_SUFFIX)
+            PolicyScope.UPDATE -> Pair(UPDATE_EXACT, UPDATE_SUFFIX)
             PolicyScope.ALL -> Pair(ALL_EXACT, ALL_SUFFIX)
         }
 

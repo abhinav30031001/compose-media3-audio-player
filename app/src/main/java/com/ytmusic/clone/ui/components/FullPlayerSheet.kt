@@ -27,8 +27,18 @@ import android.os.Build
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.zIndex
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -133,7 +143,17 @@ fun FullPlayerSheet(
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    var showQueue by remember { mutableStateOf(false) }
+    var queueExpansion by remember { mutableFloatStateOf(0f) }
+    var isDraggingQueue by remember { mutableStateOf(false) }
+    var queueSettleJob by remember { mutableStateOf<Job?>(null) }
+    var sheetHeightPx by remember { mutableFloatStateOf(0f) }
+    // v7.66: derived, so the heavy sheet doesn't recompose on every queue animation frame
+    val showQueue by remember { derivedStateOf { queueExpansion > 0f || isDraggingQueue } }
+    val queueBackEnabled by remember { derivedStateOf { queueExpansion > 0.05f } }
+    var sheetCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val latestOnPanelDragStart by rememberUpdatedState(onPanelDragStart)
+    val latestOnPanelDrag by rememberUpdatedState(onPanelDrag)
+    val latestOnPanelDragEnd by rememberUpdatedState(onPanelDragEnd)
     var menuOpen by remember { mutableStateOf(false) }
     var showPicker by remember { mutableStateOf(false) }
     var showOutputDevicesDialog by remember { mutableStateOf(false) }
@@ -194,12 +214,31 @@ fun FullPlayerSheet(
         PitchSpeedStudioDialog(onDismiss = { showPitchSpeedDialog = false })
     }
 
+    fun queueTravelPx() = sheetHeightPx.coerceAtLeast(with(density) { 400.dp.toPx() })
+
+    fun settleQueue(open: Boolean, velocityPxPerSec: Float = 0f) {
+        queueSettleJob?.cancel()
+        val target = if (open) 1f else 0f
+        queueSettleJob = gestureScope.launch {
+            val from = queueExpansion
+            val v0 = -velocityPxPerSec / queueTravelPx()
+            val toward = if (target > from) v0 else -v0
+            animate(
+                initialValue = from,
+                targetValue = target,
+                animationSpec = PanelMotion.spec(kotlin.math.abs(target - from), toward)
+            ) { v, _ -> queueExpansion = v.coerceIn(0f, 1f) }
+        }
+    }
+
     // Back closes the queue first, then the player.
-    BackHandler(enabled = showQueue) { showQueue = false }
+    BackHandler(enabled = queueBackEnabled) { settleQueue(false) }
 
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onSizeChanged { sheetHeightPx = it.height.toFloat() }
+            .onGloballyPositioned { sheetCoords = it }
             .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
             .background(YtBackground) // fully opaque base: nothing behind the player can show through
             // Swallow taps on empty areas so they can never reach the song list behind the player
@@ -214,47 +253,82 @@ fun FullPlayerSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(showQueue) {
-                    if (showQueue) return@pointerInput
+                .pointerInput(Unit) {
                     var axis = PanelGesture.Axis.NONE // locked by the first movement of each drag
+                    var draggingQueue = false
+                    var lastRootY = 0f
+                    var hasLastRootY = false
                     val sideThreshold = 96.dp.toPx()
-                    val upThreshold = 80.dp.toPx()
+                    val flingVelocity = 600.dp.toPx()
                     val tracker = VelocityTracker()
                     detectDragGestures(
-                        onDragStart = {
+                        onDragStart = { startOffset ->
                             axis = PanelGesture.Axis.NONE
+                            draggingQueue = false
                             dragY = 0f
+                            val c = sheetCoords
+                            if (c != null && c.isAttached) {
+                                lastRootY = c.localToRoot(startOffset).y
+                                hasLastRootY = true
+                            } else {
+                                hasLastRootY = false
+                            }
                             tracker.resetTracking()
                         },
                         onDrag = { change, drag ->
                             if (gestureBusy) return@detectDragGestures
+                            val c = sheetCoords
+                            val rootY = if (c != null && c.isAttached) c.localToRoot(change.position).y else null
+                            // v7.63: first onDrag has the same position as onDragStart -> root-delta is 0. Use the local
+                            // overshoot for that first event so axis lock + "swipe up = queue" see the real direction.
+                            val rootDy = if (axis != PanelGesture.Axis.NONE && rootY != null && hasLastRootY) rootY - lastRootY else drag.y
+                            if (rootY != null) {
+                                lastRootY = rootY
+                                hasLastRootY = true
+                            }
                             if (axis == PanelGesture.Axis.NONE) {
-                                axis = PanelGesture.lockAxis(drag.x, drag.y)
-                                if (axis == PanelGesture.Axis.VERTICAL) onPanelDragStart()
+                                axis = PanelGesture.lockAxis(drag.x, rootDy)
+                                if (axis == PanelGesture.Axis.VERTICAL) {
+                                    // Upward swipe opens Queue 1:1 with finger; downward swipe collapses player
+                                    draggingQueue = rootDy < 0f || queueExpansion > 0.01f
+                                    if (draggingQueue) {
+                                        isDraggingQueue = true
+                                        queueSettleJob?.cancel()
+                                    } else {
+                                        latestOnPanelDragStart()
+                                    }
+                                }
                             }
                             change.consume()
                             if (axis == PanelGesture.Axis.HORIZONTAL) {
                                 dragX += drag.x
                             } else {
-                                dragY += drag.y
-                                tracker.addPosition(change.uptimeMillis, Offset(0f, dragY))
-                                onPanelDrag(drag.y) // whole panel follows the finger
+                                dragY += rootDy
+                                if (rootY != null) {
+                                    tracker.addPosition(change.uptimeMillis, androidx.compose.ui.geometry.Offset(0f, rootY))
+                                }
+                                if (draggingQueue) {
+                                    queueExpansion = (queueExpansion - rootDy / queueTravelPx()).coerceIn(0f, 1f)
+                                } else {
+                                    latestOnPanelDrag(rootDy) // whole panel follows the finger
+                                }
                             }
                         },
                         onDragEnd = {
                             if (gestureBusy) return@detectDragGestures
                             if (axis == PanelGesture.Axis.VERTICAL) {
-                                val action = PanelGesture.decide(axis, 0f, dragY, sideThreshold, Float.MAX_VALUE, upThreshold)
-                                if (action == PanelGesture.Action.OPEN_QUEUE) {
-                                    showQueue = true
-                                    onPanelDragEnd(0f) // stay open
+                                val vy = tracker.calculateVelocity().y
+                                if (draggingQueue) {
+                                    isDraggingQueue = false
+                                    settleQueue(PanelGesture.settleExpanded(queueExpansion, vy, flingVelocity), vy)
                                 } else {
-                                    onPanelDragEnd(tracker.calculateVelocity().y)
+                                    latestOnPanelDragEnd(vy)
                                 }
                                 dragY = 0f
+                                hasLastRootY = false
                                 return@detectDragGestures
                             }
-                            val action = PanelGesture.decide(axis, dragX, 0f, sideThreshold, Float.MAX_VALUE, upThreshold)
+                            val action = PanelGesture.decide(axis, dragX, 0f, sideThreshold, Float.MAX_VALUE, Float.MAX_VALUE)
                             gestureScope.launch {
                                 gestureBusy = true
                                 try {
@@ -262,10 +336,10 @@ fun FullPlayerSheet(
                                         PanelGesture.Action.NEXT, PanelGesture.Action.PREVIOUS -> {
                                             val dir = if (action == PanelGesture.Action.NEXT) -1 else 1
                                             // slide the song out, switch, slide the new one in
-                                            animate(dragX, dir * screenWidthPx, animationSpec = tween(160)) { v, _ -> dragX = v }
+                                            animate(dragX, dir * screenWidthPx, animationSpec = tween(200)) { v, _ -> dragX = v }
                                             if (dir < 0) MusicPlayerManager.playNext() else MusicPlayerManager.playPrevious(forcePrevious = true)
                                             dragX = -dir * screenWidthPx
-                                            animate(dragX, 0f, animationSpec = tween(220)) { v, _ -> dragX = v }
+                                            animate(dragX, 0f, animationSpec = tween(280)) { v, _ -> dragX = v }
                                         }
                                         else -> animate(dragX, 0f, animationSpec = spring()) { v, _ -> dragX = v }
                                     }
@@ -273,14 +347,21 @@ fun FullPlayerSheet(
                                     gestureBusy = false
                                 }
                             }
+                            hasLastRootY = false
                         },
                         onDragCancel = {
                             if (axis == PanelGesture.Axis.VERTICAL) {
-                                onPanelDragEnd(0f)
+                                if (draggingQueue) {
+                                    isDraggingQueue = false
+                                    settleQueue(PanelGesture.settleExpanded(queueExpansion, 0f, flingVelocity), 0f)
+                                } else {
+                                    latestOnPanelDragEnd(0f)
+                                }
                                 dragY = 0f
                             } else {
                                 gestureScope.launch { animate(dragX, 0f, animationSpec = spring()) { v, _ -> dragX = v } }
                             }
+                            hasLastRootY = false
                         }
                     )
                 }
@@ -536,11 +617,9 @@ fun FullPlayerSheet(
                         } else if (!isDownloading) {
                             Toast.makeText(context, "Downloading audio...", Toast.LENGTH_SHORT).show()
                             DownloadManager.downloadSong(context, song) { success ->
-                                Toast.makeText(
-                                    context,
-                                    if (success) "Downloaded for offline playback!" else "Download failed",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                if (success) {
+                                    Toast.makeText(context, "Downloaded for offline playback!", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         }
                     }
@@ -846,7 +925,7 @@ fun FullPlayerSheet(
                 }
 
                 Button(
-                    onClick = { showQueue = true },
+                    onClick = { settleQueue(true) },
                     colors = ButtonDefaults.buttonColors(containerColor = YtChipBackground),
                     shape = RoundedCornerShape(20.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
@@ -869,7 +948,37 @@ fun FullPlayerSheet(
         }
 
         if (showQueue) {
-            QueuePanel(onClose = { showQueue = false })
+            val flingVel = with(density) { 600.dp.toPx() }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(9f)
+                    .graphicsLayer { alpha = 0.45f * queueExpansion }
+                    .background(Color.Black)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(10f)
+                    .graphicsLayer {
+                        translationY = (1f - queueExpansion) * queueTravelPx()
+                    }
+            ) {
+                QueuePanel(
+                    onClose = { settleQueue(false) },
+                    onHeaderDragStart = {
+                        isDraggingQueue = true
+                        queueSettleJob?.cancel()
+                    },
+                    onHeaderDrag = { dy ->
+                        queueExpansion = (queueExpansion - dy / queueTravelPx()).coerceIn(0f, 1f)
+                    },
+                    onHeaderDragEnd = { vy ->
+                        isDraggingQueue = false
+                        settleQueue(PanelGesture.settleExpanded(queueExpansion, vy, flingVel), vy)
+                    }
+                )
+            }
         }
     }
 

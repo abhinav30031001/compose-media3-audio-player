@@ -6,18 +6,17 @@
     @com.google.gson.annotations.SerializedName <fields>;
 }
 -keep class com.ytmusic.clone.data.model.** { *; }
--keep class com.ytmusic.clone.data.local.Playlist { *; }
--keep class com.ytmusic.clone.data.local.LibraryData { *; }
--keep class com.ytmusic.clone.data.local.SavedPlayerState { *; }
--keep class com.ytmusic.clone.data.local.BackupEnvelope { *; }
--keep class com.ytmusic.clone.data.local.BackupSummary { *; }
--keep class com.ytmusic.clone.data.local.AudioSettingsBackup { *; }
+-keep class com.ytmusic.clone.data.local.** { *; }
+-keepclassmembers class com.ytmusic.clone.data.network.** { <fields>; }
+-keep class com.ytmusic.clone.data.network.SmartFeedSection { *; }
 
 # Strip Android Log calls in release builds to eliminate information disclosure
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);
     public static int i(...);
+    public static int w(...);
+    public static int e(...);
 }
 
 # OkHttp & Okio rules

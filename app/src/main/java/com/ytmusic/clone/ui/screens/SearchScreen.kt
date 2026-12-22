@@ -113,6 +113,8 @@ fun SearchScreen(
                 MusicPlayerManager.playSong(context, directSong, listOf(directSong))
                 MusicPlayerManager.setFullPlayerExpanded(true)
             } else {
+                com.ytmusic.clone.data.local.TasteProfileStore.recordSearchIntent(q)
+                com.ytmusic.clone.data.network.RecommendationEngine.clearCache()
                 val results = YouTubeExtractor.searchSongs(q)
                 searchResults = results
             }
@@ -437,14 +439,15 @@ fun SearchScreen(
 
 private fun extractVideoId(text: String): String? {
     val clean = text.trim()
-    if (clean.length == 11 && clean.matches(Regex("^[a-zA-Z0-9_-]{11}$"))) {
-        return clean
+    if (!clean.contains("youtube.com", ignoreCase = true) && !clean.contains("youtu.be", ignoreCase = true)) {
+        return null
     }
     val patterns = listOf(
-        """v=([a-zA-Z0-9_-]{11})""",
+        """[?&]v=([a-zA-Z0-9_-]{11})""",
         """youtu\.be/([a-zA-Z0-9_-]{11})""",
-        """music\.youtube\.com/watch\?v=([a-zA-Z0-9_-]{11})""",
+        """music\.youtube\.com/watch\?(?:.*&)?v=([a-zA-Z0-9_-]{11})""",
         """youtube\.com/shorts/([a-zA-Z0-9_-]{11})""",
+        """youtube\.com/live/([a-zA-Z0-9_-]{11})""",
         """youtube\.com/embed/([a-zA-Z0-9_-]{11})"""
     )
     for (pat in patterns) {

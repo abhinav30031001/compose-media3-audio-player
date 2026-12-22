@@ -10,6 +10,7 @@ import okhttp3.Response
 import java.io.IOException
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 
 /**
  * Phase 2.2 & Tasks C7: Comprehensive SSRF & DNS rebinding protection.
@@ -56,6 +57,13 @@ object SafeDns : Dns {
             if (b0 == 169 && b1 == 254) return true
             // CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
             if (b0 == 100 && (b1 in 64..127)) return true
+            // IETF Protocol Assignments 192.0.0.0/24
+            val b2 = ipv4Bytes[2].toInt() and 0xFF
+            if (b0 == 192 && b1 == 0 && b2 == 0) return true
+            // TEST-NET-1 192.0.2.0/24, TEST-NET-2 198.51.100.0/24, TEST-NET-3 203.0.113.0/24
+            if (b0 == 192 && b1 == 0 && b2 == 2) return true
+            if (b0 == 198 && b1 == 51 && b2 == 100) return true
+            if (b0 == 203 && b1 == 0 && b2 == 113) return true
             // Benchmarking 198.18.0.0/15 (198.18.0.0 - 198.19.255.255)
             if (b0 == 198 && (b1 == 18 || b1 == 19)) return true
             // Multicast 224.0.0.0/4
@@ -69,6 +77,33 @@ object SafeDns : Dns {
             if ((b0 and 0xFE) == 0xFC) return true
             // IPv6 Link-Local fe80::/10 (fe80:: - febf::)
             if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+            // 6to4 2002::/16 & Teredo 2001:0000::/32
+            if (b0 == 0x20 && b1 == 0x02) return true
+            val b2 = raw[2].toInt() and 0xFF
+            val b3 = raw[3].toInt() and 0xFF
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true
+            // Local-use NAT64 64:ff9b:1::/48
+            val b4 = raw[4].toInt() and 0xFF
+            val b5 = raw[5].toInt() and 0xFF
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B && b4 == 0x00 && b5 == 0x01) return true
+            // Well-known NAT64 64:ff9b::/96 -> validate embedded IPv4 tail
+            val isNat64WellKnown = b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
+                (4..11).all { raw[it] == 0.toByte() }
+            if (isNat64WellKnown) {
+                val embedded = raw.copyOfRange(12, 16)
+                val eb0 = embedded[0].toInt() and 0xFF
+                val eb1 = embedded[1].toInt() and 0xFF
+                val eb2 = embedded[2].toInt() and 0xFF
+                if (eb0 == 0 || eb0 == 127 || eb0 == 10 || eb0 >= 224) return true
+                if (eb0 == 172 && eb1 in 16..31) return true
+                if (eb0 == 192 && eb1 == 168) return true
+                if (eb0 == 169 && eb1 == 254) return true
+                if (eb0 == 100 && eb1 in 64..127) return true
+                if (eb0 == 198 && (eb1 == 18 || eb1 == 19)) return true
+                if (eb0 == 192 && eb1 == 0 && (eb2 == 0 || eb2 == 2)) return true
+                if (eb0 == 198 && eb1 == 51 && eb2 == 100) return true
+                if (eb0 == 203 && eb1 == 0 && eb2 == 113) return true
+            }
         }
 
         return false
@@ -117,6 +152,7 @@ object SecureHttp {
         return OkHttpClient.Builder()
             .dns(guardedDns)
             .connectionSpecs(connectionSpecs)
+            .callTimeout(if (scope == PolicyScope.STREAM) 180L else 60L, TimeUnit.SECONDS)
             .followSslRedirects(followSslRedirects)
             .followRedirects(true)
             .addNetworkInterceptor(Interceptor { chain ->
