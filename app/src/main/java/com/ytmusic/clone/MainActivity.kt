@@ -1,124 +1,4 @@
-        pendingUpdate?.let { info ->
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = YtSurface,
-                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF333333)),
-                shadowElevation = 8.dp,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                    .fillMaxWidth()
-                    .zIndex(10f)
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.SystemUpdate,
-                            contentDescription = null,
-                            tint = YtPrimaryRed,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (isDownloadingUpdate) {
-                                    if (updateProgress < 100) "Downloading ${info.tagName}… $updateProgress%"
-                                    else "Verified! Opening installer…"
-                                } else {
-                                    "Update ${info.tagName} available"
-                                },
-                                color = YtTextPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
-                            )
-                            Text(
-                                text = updateError ?: if (isDownloadingUpdate) {
-                                    "Checking release key signature"
-                                } else {
-                                    "Tap to install · notes in Settings"
-                                },
-                                color = if (updateError != null) Color(0xFFFF5252) else YtTextSecondary,
-                                fontSize = 11.sp,
-                                maxLines = 1
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        if (!isDownloadingUpdate) {
-                            Button(
-                                onClick = {
-                                    isDownloadingUpdate = true
-                                    updateError = null
-                                    updateProgress = 0
-                                    scope.launch {
-                                        val res = AppUpdater.downloadAndVerify(context, info) { pct ->
-                                            updateProgress = pct
-                                        }
-                                        isDownloadingUpdate = false
-                                        res.onSuccess { apkFile ->
-                                            when (val install = AppUpdater.launchInstall(context, apkFile)) {
-                                                is AppUpdater.InstallResult.Launched -> pendingUpdate = null
-                                                is AppUpdater.InstallResult.PermissionSettingsOpened -> {
-                                                    android.widget.Toast.makeText(
-                                                        context,
-                                                        "Allow installs from this app, then tap Update again.",
-                                                        android.widget.Toast.LENGTH_LONG
-                                                    ).show()
-                                                }
-                                                is AppUpdater.InstallResult.Error -> updateError = install.message
-                                            }
-                                        }.onFailure { err ->
-                                            updateError = err.message ?: "Update failed"
-                                        }
-                                    }
-                                },
-                                shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = YtPrimaryRed),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) {
-                                Text(
-                                    text = "Update",
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    pendingUpdate = null
-                                    updateError = null
-                                },
-                                modifier = Modifier.size(30.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Dismiss update",
-                                    tint = YtTextSecondary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-                    if (isDownloadingUpdate) {
-                        LinearProgressIndicator(
-                            progress = { (updateProgress / 100f).coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(2.dp),
-                            color = YtPrimaryRed,
-                            trackColor = YtSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }package com.ytmusic.clone
+package com.ytmusic.clone
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -538,104 +418,125 @@ fun MainApp() {
         }
 
         pendingUpdate?.let { info ->
-            AlertDialog(
-                onDismissRequest = {
-                    if (!isDownloadingUpdate) {
-                        pendingUpdate = null
-                        updateError = null
-                    }
-                },
-                containerColor = YtSurface,
-                titleContentColor = YtTextPrimary,
-                textContentColor = YtTextSecondary,
-                title = {
-                    Text(
-                        text = "Update available",
-                        fontWeight = FontWeight.Bold
-                    )
-                },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Version ${info.tagName} is ready to install.",
-                            color = YtTextPrimary,
-                            fontSize = 14.sp
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = YtSurface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF333333)),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .fillMaxWidth()
+                    .zIndex(10f)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = YtPrimaryRed,
+                            modifier = Modifier.size(20.dp)
                         )
-                        if (info.releaseNotes.isNotBlank()) {
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = info.releaseNotes.take(400),
-                                color = YtTextSecondary,
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp
-                            )
-                        }
-                        if (isDownloadingUpdate) {
-                            LinearProgressIndicator(
-                                progress = { (updateProgress / 100f).coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth(),
-                                color = YtPrimaryRed,
-                                trackColor = YtSurfaceVariant
+                                text = if (isDownloadingUpdate) {
+                                    if (updateProgress < 100) "Downloading ${info.tagName}… $updateProgress%"
+                                    else "Verified! Opening installer…"
+                                } else {
+                                    "Update ${info.tagName} available"
+                                },
+                                color = YtTextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                             Text(
-                                text = if (updateProgress < 100) "Downloading & verifying… $updateProgress%" else "Verified! Opening installer…",
+                                text = updateError ?: if (isDownloadingUpdate) {
+                                    "Checking release key signature"
+                                } else {
+                                    "Tap to install · notes in Settings"
+                                },
+                                color = if (updateError != null) Color(0xFFFF5252) else YtTextSecondary,
                                 fontSize = 11.sp,
-                                color = YtTextSecondary
+                                maxLines = 1
                             )
                         }
-                        updateError?.let { err ->
-                            Text(text = err, fontSize = 12.sp, color = Color(0xFFFF5252))
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        enabled = !isDownloadingUpdate,
-                        onClick = {
-                            isDownloadingUpdate = true
-                            updateError = null
-                            updateProgress = 0
-                            scope.launch {
-                                val res = AppUpdater.downloadAndVerify(context, info) { pct ->
-                                    updateProgress = pct
-                                }
-                                isDownloadingUpdate = false
-                                res.onSuccess { apkFile ->
-                                    when (val install = AppUpdater.launchInstall(context, apkFile)) {
-                                        is AppUpdater.InstallResult.Launched -> pendingUpdate = null
-                                        is AppUpdater.InstallResult.PermissionSettingsOpened -> {
-                                            android.widget.Toast.makeText(
-                                                context,
-                                                "Allow installs from this app, then tap Update again.",
-                                                android.widget.Toast.LENGTH_LONG
-                                            ).show()
+                        Spacer(modifier = Modifier.width(6.dp))
+                        if (!isDownloadingUpdate) {
+                            Button(
+                                onClick = {
+                                    isDownloadingUpdate = true
+                                    updateError = null
+                                    updateProgress = 0
+                                    scope.launch {
+                                        val res = AppUpdater.downloadAndVerify(context, info) { pct ->
+                                            updateProgress = pct
                                         }
-                                        is AppUpdater.InstallResult.Error -> updateError = install.message
+                                        isDownloadingUpdate = false
+                                        res.onSuccess { apkFile ->
+                                            when (val install = AppUpdater.launchInstall(context, apkFile)) {
+                                                is AppUpdater.InstallResult.Launched -> pendingUpdate = null
+                                                is AppUpdater.InstallResult.PermissionSettingsOpened -> {
+                                                    android.widget.Toast.makeText(
+                                                        context,
+                                                        "Allow installs from this app, then tap Update again.",
+                                                        android.widget.Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
+                                                is AppUpdater.InstallResult.Error -> updateError = install.message
+                                            }
+                                        }.onFailure { err ->
+                                            updateError = err.message ?: "Update failed"
+                                        }
                                     }
-                                }.onFailure { err ->
-                                    updateError = err.message ?: "Update failed"
-                                }
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = YtPrimaryRed),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = "Update",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    pendingUpdate = null
+                                    updateError = null
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss update",
+                                    tint = YtTextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
-                    ) {
-                        Text(
-                            text = if (isDownloadingUpdate) "Downloading…" else "Update",
+                    }
+                    if (isDownloadingUpdate) {
+                        LinearProgressIndicator(
+                            progress = { (updateProgress / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp),
                             color = YtPrimaryRed,
-                            fontWeight = FontWeight.Bold
+                            trackColor = YtSurfaceVariant
                         )
                     }
-                },
-                dismissButton = {
-                    TextButton(
-                        enabled = !isDownloadingUpdate,
-                        onClick = {
-                            pendingUpdate = null
-                            updateError = null
-                        }
-                    ) {
-                        Text("Later", color = YtTextPrimary)
-                    }
                 }
-            )
+            }
         }
     }
 }
