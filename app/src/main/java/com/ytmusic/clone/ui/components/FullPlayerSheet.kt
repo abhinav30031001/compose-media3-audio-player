@@ -124,7 +124,6 @@ fun FullPlayerSheet(
     val isPlaying by MusicPlayerManager.isPlaying.collectAsState()
     val isBuffering by MusicPlayerManager.isBuffering.collectAsState()
     val playbackError by MusicPlayerManager.playbackError.collectAsState()
-    val position by MusicPlayerManager.currentPosition.collectAsState()
     val duration by MusicPlayerManager.duration.collectAsState()
     val shuffleOn by MusicPlayerManager.shuffleEnabled.collectAsState()
     val repeatMode by MusicPlayerManager.repeatMode.collectAsState()
@@ -171,10 +170,7 @@ fun FullPlayerSheet(
     var lyricsAttempt by remember { mutableStateOf(0) }
     var speedMenuOpen by remember { mutableStateOf(false) }
     var showPitchSpeedDialog by remember { mutableStateOf(false) }
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubRatio by remember { mutableFloatStateOf(0f) }
     val haptic = LocalHapticFeedback.current
-    var lastHapticMinute by remember { mutableIntStateOf(-1) }
 
 
     // v7.21: panel gestures. dragX = song content following a sideways swipe,
@@ -678,72 +674,8 @@ fun FullPlayerSheet(
 
             Spacer(modifier = Modifier.height(18.dp))
 
-            // Scrub Bar (Slider) with Decoupled Scrubbing & Real-time Scrub Bubble
-            val currentPlaybackRatio = if (duration > 0) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
-            val displayRatio = if (isScrubbing) scrubRatio else currentPlaybackRatio
-            val displayPos = if (isScrubbing) (scrubRatio * duration).toLong().coerceIn(0L, duration) else position
-            val deltaSec = ((displayPos - position) / 1000L)
-
-            Slider(
-                value = displayRatio,
-                onValueChange = { newRatio ->
-                    isScrubbing = true
-                    scrubRatio = newRatio
-                    val targetMs = (newRatio * duration).toLong()
-                    val targetMinute = (targetMs / 60_000L).toInt()
-                    if (targetMinute != lastHapticMinute && duration > 60_000L) {
-                        lastHapticMinute = targetMinute
-                        try {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        } catch (_: Exception) {}
-                    }
-                },
-                onValueChangeFinished = {
-                    val finalPos = (scrubRatio * duration).toLong().coerceIn(0L, duration)
-                    MusicPlayerManager.seekTo(finalPos)
-                    isScrubbing = false
-                    lastHapticMinute = -1
-                },
-                colors = SliderDefaults.colors(
-                    thumbColor = YtPrimaryRed,
-                    activeTrackColor = YtPrimaryRed,
-                    inactiveTrackColor = YtProgressTrack
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            // Time indicators & Scrub preview bubble
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = formatDuration(displayPos),
-                        color = if (isScrubbing) YtPrimaryRed else YtTextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = if (isScrubbing) FontWeight.Bold else FontWeight.Normal
-                    )
-                    if (isScrubbing && kotlin.math.abs(deltaSec) >= 2) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Surface(
-                            shape = RoundedCornerShape(4.dp),
-                            color = YtPrimaryRed.copy(alpha = 0.2f)
-                        ) {
-                            val sign = if (deltaSec > 0) "+" else ""
-                            Text(
-                                text = "$sign${deltaSec}s",
-                                color = YtPrimaryRed,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                            )
-                        }
-                    }
-                }
-                Text(text = formatDuration(duration), color = YtTextSecondary, fontSize = 12.sp)
-            }
+            // Isolated so the 500ms position tick only recomposes the slider & timestamps, not the whole sheet.
+            PlayerScrubSection(duration = duration, haptic = haptic)
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -1141,4 +1073,81 @@ private fun formatMs(ms: Long): String {
     val mins = totalSec / 60L
     val secs = totalSec % 60L
     return String.format("%d:%02d", mins, secs)
+}
+
+
+@Composable
+private fun PlayerScrubSection(
+    duration: Long,
+    haptic: androidx.compose.ui.hapticfeedback.HapticFeedback
+) {
+    val position by MusicPlayerManager.currentPosition.collectAsState()
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubRatio by remember { mutableFloatStateOf(0f) }
+    var lastHapticMinute by remember { mutableIntStateOf(-1) }
+
+    val currentPlaybackRatio = if (duration > 0) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
+    val displayRatio = if (isScrubbing) scrubRatio else currentPlaybackRatio
+    val displayPos = if (isScrubbing) (scrubRatio * duration).toLong().coerceIn(0L, duration) else position
+    val deltaSec = ((displayPos - position) / 1000L)
+
+    Slider(
+        value = displayRatio,
+        onValueChange = { newRatio ->
+            isScrubbing = true
+            scrubRatio = newRatio
+            val targetMs = (newRatio * duration).toLong()
+            val targetMinute = (targetMs / 60_000L).toInt()
+            if (targetMinute != lastHapticMinute && duration > 60_000L) {
+                lastHapticMinute = targetMinute
+                try {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                } catch (_: Exception) {}
+            }
+        },
+        onValueChangeFinished = {
+            val finalPos = (scrubRatio * duration).toLong().coerceIn(0L, duration)
+            MusicPlayerManager.seekTo(finalPos)
+            isScrubbing = false
+            lastHapticMinute = -1
+        },
+        colors = SliderDefaults.colors(
+            thumbColor = YtPrimaryRed,
+            activeTrackColor = YtPrimaryRed,
+            inactiveTrackColor = YtProgressTrack
+        ),
+        modifier = Modifier.fillMaxWidth()
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = formatDuration(displayPos),
+                color = if (isScrubbing) YtPrimaryRed else YtTextSecondary,
+                fontSize = 12.sp,
+                fontWeight = if (isScrubbing) FontWeight.Bold else FontWeight.Normal
+            )
+            if (isScrubbing && kotlin.math.abs(deltaSec) >= 2) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = YtPrimaryRed.copy(alpha = 0.2f)
+                ) {
+                    val sign = if (deltaSec > 0) "+" else ""
+                    Text(
+                        text = "$sign${deltaSec}s",
+                        color = YtPrimaryRed,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+            }
+        }
+        Text(text = formatDuration(duration), color = YtTextSecondary, fontSize = 12.sp)
+    }
 }
