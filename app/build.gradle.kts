@@ -12,8 +12,8 @@ android {
         applicationId = "com.ytmusic.clone"
         minSdk = 26
         targetSdk = 34
-        versionCode = 92
-        versionName = "7.62.1"
+        versionCode = 93
+        versionName = "7.63"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

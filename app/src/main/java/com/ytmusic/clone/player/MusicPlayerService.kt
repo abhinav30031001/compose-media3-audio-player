@@ -51,6 +51,8 @@ class MusicPlayerService : MediaLibraryService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var packageValidator: PackageValidator
     private var media3NotificationActive = false
+    private var pendingNotifRunnable: Runnable? = null
+    private var pendingNotifForeground = false
 
     companion object {
         const val CHANNEL_ID = "yt_music_playback_channel"
@@ -109,25 +111,27 @@ class MusicPlayerService : MediaLibraryService() {
             .build()
         mediaLibrarySession = session
         activeSession = session
-        addSession(session)
-        setListener(object : MediaSessionService.Listener {
-            override fun onForegroundServiceStartNotAllowedException() {
-                // Gracefully avoid ForegroundServiceStartNotAllowedException crash on Android 12+
-            }
-        })
-
-        // Custom notification provider to guarantee clean small icon, lockscreen visibility, and proper channel binding
+        // Register custom notification provider BEFORE addSession() so Media3 binds
+        // yt_music_playback_channel (id 1001) instead of caching default_channel_id.
         try {
             val notificationProvider = DefaultMediaNotificationProvider.Builder(this)
                 .setChannelId(CHANNEL_ID)
+                .setNotificationId(NOTIFICATION_ID)
                 .setChannelName(R.string.playback_channel_name)
                 .build().apply {
                     setSmallIcon(R.drawable.ic_notif_play_emblem)
                 }
             setMediaNotificationProvider(notificationProvider)
         } catch (e: Exception) {
-            // Fallback gracefully if builder options differ
+            android.util.Log.w("MusicPlayerService", "Custom notification provider setup failed: ${e.javaClass.simpleName}: ${e.message}")
         }
+
+        addSession(session)
+        setListener(object : MediaSessionService.Listener {
+            override fun onForegroundServiceStartNotAllowedException() {
+                // Gracefully avoid ForegroundServiceStartNotAllowedException crash on Android 12+
+            }
+        })
     }
 
     private fun createNotificationChannel() {
@@ -143,6 +147,8 @@ class MusicPlayerService : MediaLibraryService() {
             }
             val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             notificationManager?.createNotificationChannel(channel)
+            // Remove stale Media3 default channel created by earlier builds
+            notificationManager?.deleteNotificationChannel("default_channel_id")
         }
     }
 
@@ -175,8 +181,30 @@ class MusicPlayerService : MediaLibraryService() {
             MusicPlayerManager.isBuffering.value ||
             MusicPlayerManager.isTransitioningTrack() ||
             exoPlayer?.playWhenReady == true
-        media3NotificationActive = keepForeground
-        super.onUpdateNotification(session, keepForeground)
+        val mustPostNow = startInForegroundRequired || !media3NotificationActive || !isNotificationVisible(this)
+        if (mustPostNow) {
+            pendingNotifRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingNotifRunnable = null
+            pendingNotifForeground = false
+            media3NotificationActive = keepForeground
+            super.onUpdateNotification(session, keepForeground)
+            return
+        }
+        // Coalesce rapid state/metadata bursts during track transitions (e.g., 6 posts in ~160ms -> 1)
+        pendingNotifForeground = keepForeground
+        pendingNotifRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingNotifRunnable = null
+            val fg = pendingNotifForeground
+            pendingNotifForeground = false
+            media3NotificationActive = fg
+            try {
+                super.onUpdateNotification(session, fg)
+            } catch (_: Exception) {
+            }
+        }
+        pendingNotifRunnable = r
+        mainHandler.postDelayed(r, 120L)
     }
 
     @OptIn(UnstableApi::class)
@@ -227,6 +255,9 @@ class MusicPlayerService : MediaLibraryService() {
         // IMPORTANT: do NOT release the player here. It is the app-wide singleton owned by
         // MusicPlayerManager; releasing it left a dead player behind and every later
         // song looked "stuck" until the app process was killed.
+        pendingNotifRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingNotifRunnable = null
+        pendingNotifForeground = false
         media3NotificationActive = false
         mediaLibrarySession?.release()
         mediaLibrarySession = null
@@ -244,7 +275,9 @@ class MusicPlayerService : MediaLibraryService() {
     private fun songToMediaItem(song: Song): MediaItem {
         val metadataBuilder = MediaMetadata.Builder()
             .setTitle(song.title)
+            .setDisplayTitle(song.title)
             .setArtist(song.artist)
+            .setSubtitle(song.artist)
             .setIsBrowsable(false)
             .setIsPlayable(true)
         if (song.thumbnailUrl.isNotBlank()) {

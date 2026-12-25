@@ -554,8 +554,16 @@ fun FullPlayerSheet(
                         ThumbnailUtils.upgrade(song.thumbnailUrl)
                     }
 
+                    val fullArtworkCtx = androidx.compose.ui.platform.LocalContext.current
+                    val fullArtworkRequest = remember(fullArtworkUrl) {
+                        ImageRequest.Builder(fullArtworkCtx)
+                            .data(fullArtworkUrl)
+                            .size(800, 800)
+                            .crossfade(true)
+                            .build()
+                    }
                     AsyncImage(
-                        model = fullArtworkUrl,
+                        model = fullArtworkRequest,
                         contentDescription = song.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier

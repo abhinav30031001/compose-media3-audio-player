@@ -34,7 +34,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
-import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
@@ -319,29 +318,10 @@ object MusicPlayerManager {
     private var isOfflinePaused = false
     private var networkCallbackRegistered = false
 
-    // v7.25: WakeLock & WifiLock to ensure background playback and stream resolution never stall when screen is off
-    private var wakeLock: PowerManager.WakeLock? = null
+    // v7.25: WifiLock for online streaming only (CPU wake lock is managed by ExoPlayer via C.WAKE_MODE_NETWORK)
     private var wifiLock: WifiManager.WifiLock? = null
 
     fun updateNetworkLocks(context: Context, isOnlineStream: Boolean) {
-        // CPU wakeLock is held so audio decoding never drops in the background
-        try {
-            if (wakeLock == null) {
-                val powerManager = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                wakeLock = powerManager?.newWakeLock(
-                    PowerManager.PARTIAL_WAKE_LOCK,
-                    "YTMusicClone:PlaybackWakeLock"
-                )?.apply {
-                    setReferenceCounted(false)
-                }
-            }
-            if (wakeLock?.isHeld != true) {
-                wakeLock?.acquire(30 * 60 * 1000L) // 30 min safety timeout
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not acquire wake lock", e)
-        }
-
         // WifiLock optimization: ONLY hold WifiLock during online network streaming.
         // For offline downloaded files and cached playback, release WifiLock so the Wi-Fi chip enters deep sleep (~15-20% battery savings).
         try {
@@ -381,13 +361,6 @@ object MusicPlayerManager {
     }
 
     private fun releaseLocks() {
-        try {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Error releasing wake lock", e)
-        }
         try {
             if (wifiLock?.isHeld == true) {
                 wifiLock?.release()
@@ -1195,9 +1168,9 @@ object MusicPlayerManager {
 
     /** Cache key unique per song AND format, so Opus/AAC/HLS bytes of one song can never mix. */
     internal fun cacheKeyFor(songId: String, format: String): String =
-        songId + "|" + format.replace(" ", "")
+        "audio|" + songId + "|" + format.replace(" ", "")
 
-    private const val PREBUFFER_BYTES = 400_000L // ~25 s of Opus: makes the next track start instantly
+    private const val PREBUFFER_BYTES = 200_000L // ~12 s of Opus: fast start with half the wasted bytes on skip
 
     private fun progressiveCacheFactory(context: Context, userAgent: String?): CacheDataSource.Factory {
         val upstream = androidx.media3.datasource.DefaultDataSource.Factory(
@@ -1213,6 +1186,7 @@ object MusicPlayerManager {
     /** Downloads the first seconds of the next track into the audio cache (progressive tiers only). */
     private fun prebufferStart(videoId: String, stream: YouTubeExtractor.ResolvedStream) {
         val ctx = appContext ?: return
+        if (!_isPlaying.value) return
         if (stream.url.contains(".m3u8") || stream.client == VisionOsHlsResolver.TIER_ID) return
         scope.launch(Dispatchers.IO) {
             try {
@@ -1841,7 +1815,9 @@ object MusicPlayerManager {
                     val artworkBytes = withTimeoutOrNull(400L) { loadArtworkBytes(song.thumbnailUrl, song.id) }
                     val metadataBuilder = MediaMetadata.Builder()
                         .setTitle(song.title)
+                        .setDisplayTitle(song.title)
                         .setArtist(song.artist)
+                        .setSubtitle(song.artist)
                         .setArtworkUri(Uri.parse(song.thumbnailUrl))
                     if (artworkBytes != null) {
                         metadataBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
@@ -2184,7 +2160,7 @@ object MusicPlayerManager {
                     streamLoudnessDb = stream.loudnessDb
                     secondaryAudioUrl = stream.secondaryAudioUrl
                     streamFormatLabel = stream.format
-                    cacheKey = (if (wantVideo) "video|" + (resolvedVideoId ?: song.id) + "|" + stream.format.replace(" ", "") else "audio|" + cacheKeyFor(song.id, stream.format))
+                    cacheKey = (if (wantVideo) "video|" + (resolvedVideoId ?: song.id) + "|" + stream.format.replace(" ", "") else cacheKeyFor(song.id, stream.format))
                     _currentSong.value = song.copy(format = stream.format, loudnessDb = stream.loudnessDb)
                     Log.d(TAG, "Playing via ${stream.client}: ${stream.format}")
                 }
@@ -2192,7 +2168,9 @@ object MusicPlayerManager {
                 val artworkBytes = withTimeoutOrNull(1500L) { artworkJob.await() }
                 val metadataBuilder = MediaMetadata.Builder()
                     .setTitle(song.title)
+                    .setDisplayTitle(song.title)
                     .setArtist(song.artist)
+                    .setSubtitle(song.artist)
                     .setArtworkUri(Uri.parse(song.thumbnailUrl))
                 if (artworkBytes != null) {
                     metadataBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
@@ -2430,6 +2408,7 @@ object MusicPlayerManager {
     }
 
     fun triggerPrefetchForNextTrack() {
+        if (!_isPlaying.value) return
         if (_repeatMode.value == RepeatMode.ONE) return
         val nextSong = getNextSongInQueue() ?: return
         if (nextSong.id == _currentSong.value?.id) return
