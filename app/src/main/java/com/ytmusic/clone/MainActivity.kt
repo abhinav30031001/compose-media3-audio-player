@@ -66,22 +66,18 @@ class MainActivity : ComponentActivity() {
         // Force explicit title and TaskDescription so Android Recent Apps switcher displays "YT Music" instead of package name
         title = getString(R.string.app_name)
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                setTaskDescription(
-                    android.app.ActivityManager.TaskDescription.Builder()
-                        .setLabel(getString(R.string.app_name))
-                        .build()
-                )
+            val appLabel = getString(R.string.app_name)
+            val primaryColor = 0xFF030303.toInt()
+            val taskDescription = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                android.app.ActivityManager.TaskDescription.Builder()
+                    .setLabel(appLabel)
+                    .setPrimaryColor(primaryColor)
+                    .build()
             } else {
                 @Suppress("DEPRECATION")
-                setTaskDescription(
-                    android.app.ActivityManager.TaskDescription(
-                        getString(R.string.app_name),
-                        null,
-                        0xFF030303.toInt()
-                    )
-                )
+                android.app.ActivityManager.TaskDescription(appLabel, null, primaryColor)
             }
+            setTaskDescription(taskDescription)
         } catch (e: Exception) {
             // Ignore if OEM modifies TaskDescription
         }
