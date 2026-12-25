@@ -1819,6 +1819,7 @@ object MusicPlayerManager {
                         .setArtist(song.artist)
                         .setSubtitle(song.artist)
                         .setArtworkUri(Uri.parse(song.thumbnailUrl))
+                    if (song.album.isNotBlank()) metadataBuilder.setAlbumTitle(song.album)
                     if (artworkBytes != null) {
                         metadataBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                     }
@@ -2172,6 +2173,7 @@ object MusicPlayerManager {
                     .setArtist(song.artist)
                     .setSubtitle(song.artist)
                     .setArtworkUri(Uri.parse(song.thumbnailUrl))
+                if (song.album.isNotBlank()) metadataBuilder.setAlbumTitle(song.album)
                 if (artworkBytes != null) {
                     metadataBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                 }

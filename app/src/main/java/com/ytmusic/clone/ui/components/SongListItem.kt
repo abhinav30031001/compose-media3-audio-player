@@ -198,8 +198,16 @@ private fun SongListItemBody(
             .padding(horizontal = horizontalPadding, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        AsyncImage(
-            model = song.thumbnailUrl,
+        val rowThumbReqCtx = androidx.compose.ui.platform.LocalContext.current
+            val rowThumbReq = androidx.compose.runtime.remember(song.thumbnailUrl) {
+                coil.request.ImageRequest.Builder(rowThumbReqCtx)
+                    .data(song.thumbnailUrl)
+                    .size(200, 200)
+                    .allowRgb565(true)
+                    .build()
+            }
+            AsyncImage(
+                model = rowThumbReq,
             contentDescription = song.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier

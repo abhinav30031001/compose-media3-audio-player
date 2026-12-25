@@ -179,8 +179,16 @@ fun MiniPlayer(
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val miniThumbReqCtx = androidx.compose.ui.platform.LocalContext.current
+            val miniThumbReq = androidx.compose.runtime.remember(currentSong?.thumbnailUrl) {
+                coil.request.ImageRequest.Builder(miniThumbReqCtx)
+                    .data(currentSong?.thumbnailUrl)
+                    .size(200, 200)
+                    .allowRgb565(true)
+                    .build()
+            }
             AsyncImage(
-                model = currentSong?.thumbnailUrl,
+                model = miniThumbReq,
                 contentDescription = currentSong?.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier

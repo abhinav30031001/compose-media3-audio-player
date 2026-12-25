@@ -1039,8 +1039,16 @@ private fun SongRow(songs: List<Song>, onPlay: (Song) -> Unit) {
                     .width(140.dp)
                     .clickable { onPlay(song) }
             ) {
-                AsyncImage(
-                    model = song.thumbnailUrl,
+                val homeThumbReqCtx = androidx.compose.ui.platform.LocalContext.current
+            val homeThumbReq = androidx.compose.runtime.remember(song.thumbnailUrl) {
+                coil.request.ImageRequest.Builder(homeThumbReqCtx)
+                    .data(song.thumbnailUrl)
+                    .size(420, 420)
+                    .allowRgb565(true)
+                    .build()
+            }
+            AsyncImage(
+                model = homeThumbReq,
                     contentDescription = song.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier

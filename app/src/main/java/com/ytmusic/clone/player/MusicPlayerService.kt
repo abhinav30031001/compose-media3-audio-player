@@ -280,6 +280,7 @@ class MusicPlayerService : MediaLibraryService() {
             .setSubtitle(song.artist)
             .setIsBrowsable(false)
             .setIsPlayable(true)
+        if (song.album.isNotBlank()) metadataBuilder.setAlbumTitle(song.album)
         if (song.thumbnailUrl.isNotBlank()) {
             try {
                 metadataBuilder.setArtworkUri(Uri.parse(song.thumbnailUrl))

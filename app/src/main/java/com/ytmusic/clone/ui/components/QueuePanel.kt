@@ -422,8 +422,16 @@ internal fun QueuePanel(
                             modifier = Modifier.size(44.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            AsyncImage(
-                                model = item.thumbnailUrl,
+                            val queueThumbReqCtx = androidx.compose.ui.platform.LocalContext.current
+            val queueThumbReq = androidx.compose.runtime.remember(item.thumbnailUrl) {
+                coil.request.ImageRequest.Builder(queueThumbReqCtx)
+                    .data(item.thumbnailUrl)
+                    .size(200, 200)
+                    .allowRgb565(true)
+                    .build()
+            }
+            AsyncImage(
+                model = queueThumbReq,
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier

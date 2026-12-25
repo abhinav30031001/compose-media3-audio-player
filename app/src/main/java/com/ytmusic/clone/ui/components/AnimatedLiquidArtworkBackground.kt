@@ -5,11 +5,9 @@ import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
-import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -41,73 +39,17 @@ private fun createGlowBlobBitmap(color: Color, midAlpha: Float): ImageBitmap {
     return bmp.asImageBitmap()
 }
 
+/**
+ * Static ambient artwork glow backdrop (0 continuous animation frames, minimal GPU fill-rate).
+ * Keeps the exact signature so FullPlayerSheet and LyricsPanel remain unchanged.
+ */
 @Composable
 fun AnimatedLiquidArtworkBackground(
     accentColor: Color,
     modifier: Modifier = Modifier,
-    isPlaying: Boolean = true
+    @Suppress("UNUSED_PARAMETER") isPlaying: Boolean = true
 ) {
-    // Truly remove the infinite transition from composition when paused (0 vsync callbacks, 0 redraws).
-    if (isPlaying) {
-        val infiniteTransition = rememberInfiniteTransition(label = "liquidArtworkMotion")
-
-        val phase1 by infiniteTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 10000, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "phase1"
-        )
-
-        val phase2 by infiniteTransition.animateFloat(
-            initialValue = 1f,
-            targetValue = 0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 14000, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "phase2"
-        )
-
-        val pulseScale by infiniteTransition.animateFloat(
-            initialValue = 0.90f,
-            targetValue = 1.25f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 7000, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "pulseScale"
-        )
-
-        LiquidArtworkCanvas(
-            accentColor = accentColor,
-            phase1 = phase1,
-            phase2 = phase2,
-            pulseScale = pulseScale,
-            modifier = modifier
-        )
-    } else {
-        LiquidArtworkCanvas(
-            accentColor = accentColor,
-            phase1 = 0.25f,
-            phase2 = 0.75f,
-            pulseScale = 1.0f,
-            modifier = modifier
-        )
-    }
-}
-
-@Composable
-private fun LiquidArtworkCanvas(
-    accentColor: Color,
-    phase1: Float,
-    phase2: Float,
-    pulseScale: Float,
-    modifier: Modifier = Modifier
-) {
-    // Quantize accent color slightly so smooth animateColorAsState doesn't rebuild bitmaps every frame
+    // Quantize accent color slightly so smooth animateColorAsState transitions don't rebuild bitmaps per frame
     val quantizedColor = remember(
         (accentColor.red * 32).roundToInt(),
         (accentColor.green * 32).roundToInt(),
@@ -123,8 +65,7 @@ private fun LiquidArtworkCanvas(
             (quantizedColor.blue * 255).toInt(),
             hsv
         )
-        val baseHue = hsv[0]
-        hsv[0] = (baseHue + 45f) % 360f
+        hsv[0] = (hsv[0] + 45f) % 360f
         val color2 = Color(android.graphics.Color.HSVToColor(hsv)).copy(alpha = 0.72f)
 
         Pair(
@@ -148,10 +89,9 @@ private fun LiquidArtworkCanvas(
 
         drawRect(color = Color(0xFF0A0A0A))
 
-        // Blob 1: simple GPU-filtered textured quad blit (0 shader rebuilds per frame)
-        val cx1 = w * (0.20f + 0.45f * phase1)
-        val cy1 = h * (0.15f + 0.20f * phase2)
-        val r1 = w * 0.90f * pulseScale
+        val cx1 = w * 0.3125f
+        val cy1 = h * 0.30f
+        val r1 = w * 0.90f
         val d1 = (r1 * 2f).roundToInt().coerceAtLeast(1)
         drawImage(
             image = blobs.first,
@@ -159,10 +99,9 @@ private fun LiquidArtworkCanvas(
             dstSize = IntSize(d1, d1)
         )
 
-        // Blob 2
-        val cx2 = w * (0.85f - 0.40f * phase2)
-        val cy2 = h * (0.40f + 0.30f * phase1)
-        val r2 = w * 0.85f * (2.15f - pulseScale)
+        val cx2 = w * 0.55f
+        val cy2 = h * 0.475f
+        val r2 = w * 0.9775f
         val d2 = (r2 * 2f).roundToInt().coerceAtLeast(1)
         drawImage(
             image = blobs.second,

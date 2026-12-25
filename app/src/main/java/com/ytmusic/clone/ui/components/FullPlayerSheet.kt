@@ -558,7 +558,8 @@ fun FullPlayerSheet(
                     val fullArtworkRequest = remember(fullArtworkUrl) {
                         ImageRequest.Builder(fullArtworkCtx)
                             .data(fullArtworkUrl)
-                            .size(800, 800)
+                            .size(720, 720)
+                            .allowRgb565(true)
                             .crossfade(true)
                             .build()
                     }
