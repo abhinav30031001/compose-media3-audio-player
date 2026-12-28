@@ -1,14 +1,14 @@
-# 🎵 YouTube Music Android Client (v7.69)
+# 🎵 YouTube Music Android Client (v7.70)
 
 An ultra-lightweight (~2.2 MB), privacy-hardened Android music client built with **Kotlin**, **Jetpack Compose**, and **AndroidX Media3 (ExoPlayer)**. Featuring a 100% on-device multi-client extraction engine, a research-backed on-device recommendation engine, hardware-backed Keystore AEAD encryption, strict SSRF defenses, zero telemetry, zero backend accounts, and deep audio DSP control.
 
-- **Version**: `7.69` (`versionCode = 99`)
+- **Version**: `7.70` (`versionCode = 100`)
 - **Android SDK**: `minSdk = 26`, `targetSdk = 34`, `compileSdk = 34`
 - **Data Storage**: Strictly on-device (`SharedPreferences` + AES-256-GCM encrypted JSON in `filesDir`, zero Room DB, zero cloud sync)
 
 ---
 
-## 🧠 On-Device Recommendation & Personalization Engine (v7.69)
+## 🧠 On-Device Recommendation & Personalization Engine (v7.70)
 
 Everything runs locally with zero accounts, zero telemetry, and zero third-party music APIs:
 
@@ -30,7 +30,7 @@ Everything runs locally with zero accounts, zero telemetry, and zero third-party
 - **Safe Wildcard Interleaving**: Injects mode-tuned exploratory picks guarded against `dedupKey` collisions and never placed in slot #1.
 - **Zero-Permission Context Signals**: Nullable `routeBuckets` (`HEADPHONES` / `SPEAKER`) via `AudioManager.getDevices(GET_DEVICES_OUTPUTS)` and `dayTypeBuckets` (`WEEKDAY` / `WEEKEND`) with **14-day decay** and a strict **`[0.0, 0.15]` additive cap**.
 - **Multilingual Energy Hint & Anti-Whiplash Guard**: Word-boundary English + transliterated regional keyword cues estimate track energy (`estimateEnergyHint`), reset `lastCompletedEnergy` after a 30-minute session gap, and apply a cautious **`Happy → Sad` guard (`-0.12`)** (skipped in `COMFORT` mode and calm searches).
-- **5-Track Mood Lift Helper (`buildMoodLiftQueue`)**: Ready-to-wire energy bridge (`0.25..0.85`) deduplicated by track `id` and `dedupKey` (not yet attached to a Home UI chip).
+- **5-Track Mood Lift Helper (`buildMoodLiftQueue`)**: Ready-to-wire energy bridge (`0.25..0.85`) deduplicated by track `id` and `dedupKey` (wired to the Home screen as the **Lift Your Mood** 5-track card alongside **Jump Back In**, 2-row compact grids, **More like `<Song>`**, now-playing red highlights, and long-press quick menus).
 
 ---
 
@@ -135,7 +135,7 @@ The app is engineered around defensive threat modeling to ensure zero identity l
 - Release workflow is included at `github/workflows/release.yml` (move/rename it to `.github/workflows/release.yml` with the leading dot if pushing fresh to GitHub so Actions picks it up automatically).
 
 ### Building in Google Colab
-1. Upload `ytmusic-v769.zip` to your Colab session.
+1. Upload `ytmusic-v770.zip` to your Colab session.
 2. Run the provided builder script to compile with R8 minification and sign with your release key.
 
 ### Building Locally via Gradle
@@ -158,7 +158,7 @@ The output APK is generated at `app/build/outputs/apk/release/app-release.apk` (
 
 ## 📚 Research Foundations
 
-The v7.69 on-device recommendation architecture draws from six peer-reviewed papers, adapted for zero-backend privacy:
+The v7.70 on-device recommendation architecture draws from six peer-reviewed papers, adapted for zero-backend privacy:
 
 - Covington et al. (2016) — Deep Neural Networks for YouTube Recommendations: [PDF](https://research.google.com/pubs/archive/45530.pdf)
 - Brost et al. (2019) — The Music Streaming Sessions Dataset (session flow & skips): [PDF](https://arxiv.org/pdf/1901.09851)
