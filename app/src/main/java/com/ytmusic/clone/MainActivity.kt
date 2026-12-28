@@ -468,6 +468,15 @@ fun MainApp() {
                         if (!isDownloadingUpdate) {
                             Button(
                                 onClick = {
+                                    if (!AppUpdater.canInstallPackages(context)) {
+                                        AppUpdater.openInstallPermissionSettings(context)
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Allow 'Install unknown apps', then tap Update again.",
+                                            android.widget.Toast.LENGTH_LONG
+                                        ).show()
+                                        return@Button
+                                    }
                                     isDownloadingUpdate = true
                                     updateError = null
                                     updateProgress = 0

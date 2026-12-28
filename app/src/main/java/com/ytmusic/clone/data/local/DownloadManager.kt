@@ -50,6 +50,7 @@ object DownloadManager {
     private const val PENDING_BATCH_FILE = "pending_batch_queue.json"
     private const val AAD_NAME = "downloads_index"
     private const val MAX_DOWNLOAD_BYTES = 200L * 1024L * 1024L // 200 MB maximum cap per song (Task 5.2)
+    private const val CHUNK_SIZE_BYTES = 4L * 1024L * 1024L   // 4 MB sequential Range chunks (matches MeTube)
     private const val FREE_SPACE_BUFFER = 50L * 1024L * 1024L  // 50 MB required free space buffer (Task 5.2)
     private const val PART_RETENTION_MS = 24L * 60L * 60L * 1000L // Keep interrupted .part files for 24h for resume
     private const val RATE_LIMIT_MSG = "Close the app. Turn on airplane mode for 10-15 seconds and come back !!"
@@ -61,6 +62,10 @@ object DownloadManager {
     private val clearEpoch = AtomicLong(0L)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val pendingIds = ConcurrentHashMap.newKeySet<String>()
+    private val pauseRequested = AtomicBoolean(false)
+
+    private val _pausedBatchCount = MutableStateFlow(0)
+    val pausedBatchCount = _pausedBatchCount.asStateFlow()
 
     private val _downloadedSongs = MutableStateFlow<List<Song>>(emptyList())
     val downloadedSongs = _downloadedSongs.asStateFlow()
@@ -85,6 +90,7 @@ object DownloadManager {
             migrateLegacyExternalStorage(appContext)
             loadDownloadedIndex(appContext)
             rescanOrphanedAudioFiles(appContext)
+            _pausedBatchCount.value = loadPendingBatch(appContext).size
             refreshTotalBytes(appContext)
         }
     }
@@ -419,6 +425,8 @@ object DownloadManager {
         val myEpoch: Long
         val initialSnapshot: List<Song>
         synchronized(this) {
+            pauseRequested.set(false)
+            _pausedBatchCount.value = 0
             myEpoch = clearEpoch.get()
             todo = songs.distinctBy { it.id }.filter {
                 !isSongDownloaded(it.id) && pendingIds.add(it.id)
@@ -440,7 +448,7 @@ object DownloadManager {
             var lastWaveCompleted = 0
             try {
                 for ((index, s) in todo.withIndex()) {
-                    if (clearEpoch.get() != myEpoch || rateLimited) break
+                    if (clearEpoch.get() != myEpoch || rateLimited || pauseRequested.get()) break
                     if (index > 0) {
                         val pauseMs = if (completedCount > 0 && completedCount % 10 == 0 && completedCount != lastWaveCompleted) {
                             lastWaveCompleted = completedCount
@@ -450,7 +458,7 @@ object DownloadManager {
                         }
                         delay(pauseMs)
                     }
-                    if (clearEpoch.get() != myEpoch || rateLimited) break
+                    if (clearEpoch.get() != myEpoch || rateLimited || pauseRequested.get()) break
                     try {
                         when (
                             doDownloadWithRetry(
@@ -488,7 +496,7 @@ object DownloadManager {
                             remainingAfter = updated
                             updated
                         }
-                        if (!rateLimited && consecutiveFailures < 3 && clearEpoch.get() == myEpoch) {
+                        if (!rateLimited && consecutiveFailures < 3 && !pauseRequested.get() && clearEpoch.get() == myEpoch) {
                             savePendingBatch(appContext, remainingAfter)
                         }
                     }
@@ -527,9 +535,17 @@ object DownloadManager {
                     stillRemaining = updated
                     updated
                 }
-                if (clearEpoch.get() == myEpoch && !rateLimited && consecutiveFailures < 3) {
-                    if (stillRemaining.isEmpty()) clearPendingBatch(appContext)
-                    else savePendingBatch(appContext, stillRemaining)
+                if (clearEpoch.get() == myEpoch) {
+                    if (pauseRequested.get()) {
+                        // pauseActiveDownloads() already set _pausedBatchCount and queued persistence
+                    } else if (rateLimited || consecutiveFailures >= 3) {
+                        _pausedBatchCount.value = loadPendingBatch(appContext).size
+                    } else if (stillRemaining.isEmpty()) {
+                        clearPendingBatch(appContext)
+                        _pausedBatchCount.value = 0
+                    } else {
+                        savePendingBatch(appContext, stillRemaining)
+                    }
                 }
             }
         }
@@ -556,7 +572,7 @@ object DownloadManager {
         var sawStreamRetry = false
 
         for (attempt in 1..maxAttempts) {
-            if (clearEpoch.get() != epoch) return BatchOutcome.SKIPPED_TRACK
+            if (clearEpoch.get() != epoch || pauseRequested.get()) return BatchOutcome.SKIPPED_TRACK
             var lastTierWideReason: String? = null
             val resolved = DefaultResolverChain.instance.resolve(
                 videoId = song.id,
@@ -620,7 +636,7 @@ object DownloadManager {
         return if (sawStreamRetry) BatchOutcome.NETWORK_ERROR else BatchOutcome.SKIPPED_TRACK
     }
 
-    private fun tryDownloadStream(
+    private suspend fun tryDownloadStream(
         context: Context,
         song: Song,
         resolved: Resolved.Progressive,
@@ -658,166 +674,205 @@ object DownloadManager {
             }
         }
 
-        val reqBuilder = YoutubeRequests.build(
-            url = resolved.url,
-            position = if (startByte > 0L) startByte else 0L,
-            length = -1L,
-            userAgent = resolved.userAgent
-        ).newBuilder()
-            .header("Accept-Encoding", "identity")
-        if (startByte > 0L && storedEtag != null) {
-            reqBuilder.header("If-Range", storedEtag)
-        }
+        var offset = startByte
+        var expectedTotal = -1L
+        var lastShown = 0f
+        var checkedSpaceAndCap = false
+        var chunkRetries = 0
+        val buffer = ByteArray(64 * 1024)
 
         try {
-            client.newCall(reqBuilder.build()).execute().use { response ->
-                val code = response.code
-                if (code == 416 && startByte > 0L && partFile.exists()) {
-                    val contentRange = response.header("Content-Range")
-                    val remoteTotal = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
-                    if (clearEpoch.get() != epoch) return DownloadAttemptResult.RETRYABLE
-                    if (remoteTotal != null && startByte == remoteTotal && isValidAudioHeader(partFile, expectedExtension = extension)) {
-                        Log.i(TAG, "HTTP 416 with complete .part ($startByte bytes), promoting to final file")
-                        val renamed = partFile.renameTo(targetFile) || run {
-                            if (targetFile.exists()) targetFile.delete()
-                            partFile.renameTo(targetFile)
-                        }
-                        if (renamed) {
-                            if (metaFile.exists()) metaFile.delete()
-                            if (clearEpoch.get() != epoch) {
-                                targetFile.delete()
-                                return DownloadAttemptResult.RETRYABLE
-                            }
-                            val recoveredSong = song.copy(
-                                isDownloaded = true,
-                                localFilePath = targetFile.absolutePath,
-                                thumbnailUrl = com.ytmusic.clone.data.model.ThumbnailUtils.upgrade(song.thumbnailUrl),
-                                format = resolved.format,
-                                loudnessDb = resolved.loudnessDb
-                            )
-                            synchronized(this) {
-                                if (clearEpoch.get() != epoch) {
-                                    targetFile.delete()
-                                    return DownloadAttemptResult.RETRYABLE
-                                }
-                                val list = _downloadedSongs.value.toMutableList()
-                                list.removeAll { it.id == song.id }
-                                list.add(recoveredSong)
-                                _downloadedSongs.value = list
-                                saveDownloadedIndex(context)
-                            }
-                            if (clearEpoch.get() == epoch) refreshTotalBytes(context)
-                            return DownloadAttemptResult.OK
-                        }
-                    }
-                    Log.w(TAG, "Stale/mismatched .part on HTTP 416 (local=$startByte, remote=$remoteTotal); deleting for fresh retry")
+            while (expectedTotal < 0L || offset < expectedTotal) {
+                if (pauseRequested.get()) {
+                    return DownloadAttemptResult.RETRYABLE
+                }
+                if (clearEpoch.get() != epoch) {
                     partFile.delete()
                     metaFile.delete()
                     return DownloadAttemptResult.RETRYABLE
                 }
-                if (code == 429 || code == 403) {
-                    Log.w(TAG, "Download rate-limited / blocked: HTTP $code from ${resolved.tierId}")
-                    return DownloadAttemptResult.RATE_LIMITED
-                }
-                if (code != 200 && code != 206) {
-                    Log.w(TAG, "Download HTTP $code from ${resolved.tierId}")
-                    return DownloadAttemptResult.RETRYABLE
+
+                val reqBuilder = YoutubeRequests.build(
+                    url = resolved.url,
+                    position = offset,
+                    length = CHUNK_SIZE_BYTES,
+                    userAgent = resolved.userAgent
+                ).newBuilder()
+                    .header("Accept-Encoding", "identity")
+                if (offset > 0L && storedEtag != null) {
+                    reqBuilder.header("If-Range", storedEtag)
                 }
 
-                val appendMode = (code == 206 && startByte > 0L)
-                if (appendMode) {
-                    val cr = response.header("Content-Range")
-                    val crStart = cr?.substringAfter("bytes ", "")?.substringBefore("-", "")?.trim()?.toLongOrNull()
-                    val crTotal = cr?.substringAfterLast("/", "")?.trim()?.toLongOrNull()
-                    if (crStart == null || crStart != startByte || (crTotal != null && crTotal < startByte)) {
-                        Log.w(TAG, "HTTP 206 Content-Range mismatch (expected start=$startByte, header=$cr); resetting .part")
-                        partFile.delete()
-                        metaFile.delete()
-                        return DownloadAttemptResult.RETRYABLE
-                    }
-                }
-                val body = response.body ?: return DownloadAttemptResult.RETRYABLE
-                val totalLength = body.contentLength()
-                if (appendMode && totalLength > 0 && startByte > MAX_DOWNLOAD_BYTES - totalLength) {
-                    Log.w(TAG, "Download rejected: resumed size exceeds 200 MB cap")
-                    return DownloadAttemptResult.RETRYABLE
-                }
-                val expectedTotal = if (appendMode && totalLength > 0) totalLength + startByte else totalLength
+                val chunkResult = try {
+                    client.newCall(reqBuilder.build()).execute().use { response ->
+                        val code = response.code
+                        if (code == 416 && offset > 0L && partFile.exists()) {
+                            val contentRange = response.header("Content-Range")
+                            val remoteTotal = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
+                            if (clearEpoch.get() != epoch) return DownloadAttemptResult.RETRYABLE
+                            if (remoteTotal != null && offset == remoteTotal && isValidAudioHeader(partFile, expectedExtension = extension)) {
+                                Log.i(TAG, "HTTP 416 with complete .part ($offset bytes), promoting to final file")
+                                expectedTotal = offset
+                                return@use "DONE"
+                            }
+                            Log.w(TAG, "Stale/mismatched .part on HTTP 416 (local=$offset, remote=$remoteTotal); deleting for fresh retry")
+                            partFile.delete()
+                            metaFile.delete()
+                            return DownloadAttemptResult.RETRYABLE
+                        }
+                        if (code == 429 || code == 403) {
+                            Log.w(TAG, "Download rate-limited / blocked: HTTP $code from ${resolved.tierId} at offset $offset")
+                            return DownloadAttemptResult.RATE_LIMITED
+                        }
+                        if (code != 200 && code != 206) {
+                            Log.w(TAG, "Download HTTP $code from ${resolved.tierId} at offset $offset")
+                            return DownloadAttemptResult.RETRYABLE
+                        }
 
-                // Check 200 MB maximum download size cap (Task 5.2)
-                if (expectedTotal > MAX_DOWNLOAD_BYTES) {
-                    Log.w(TAG, "Download rejected: size ($expectedTotal bytes) exceeds 200 MB cap")
-                    return DownloadAttemptResult.RETRYABLE
-                }
-
-                // Check free space using remaining bytes to write + 50 MB buffer (overflow-safe)
-                val remainingToWrite = if (appendMode && totalLength > 0) totalLength else expectedTotal
-                val usable = storage.usableSpace
-                val requiredSpace = if (remainingToWrite > 0 && remainingToWrite <= Long.MAX_VALUE - FREE_SPACE_BUFFER) {
-                    remainingToWrite + FREE_SPACE_BUFFER
-                } else {
-                    Long.MAX_VALUE
-                }
-                if (remainingToWrite > 0 && usable < requiredSpace) {
-                    Log.w(TAG, "Not enough free storage space: $usable bytes free")
-                    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                    mainHandler.post {
-                        android.widget.Toast.makeText(context.applicationContext, "Not enough free storage space for download", android.widget.Toast.LENGTH_LONG).show()
-                    }
-                    return DownloadAttemptResult.RETRYABLE
-                }
-
-                // If server returned 200 instead of 206, server restarted stream: clear old .part and stale ETag
-                if (!appendMode) {
-                    if (partFile.exists()) partFile.delete()
-                    if (metaFile.exists()) metaFile.delete()
-                }
-
-                // Save versioned metadata atomically for safe resume
-                val metaContent = buildString {
-                    appendLine("V:2")
-                    if (currentItag.isNotEmpty()) appendLine("ITAG:$currentItag")
-                    response.header("ETag")?.takeIf { it.isNotBlank() }?.let { appendLine("ETAG:$it") }
-                }
-                try { SafeAtomicFile.writeBytes(metaFile, metaContent.toByteArray(Charsets.UTF_8)) } catch (_: Exception) {}
-
-                var downloadedBytes = if (appendMode) startByte else 0L
-                var lastShown = 0f
-
-                body.byteStream().use { input ->
-                    FileOutputStream(partFile, appendMode).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var n: Int
-                        while (input.read(buffer).also { n = it } != -1) {
-                            if (clearEpoch.get() != epoch) {
+                        val appendMode = (code == 206 && offset > 0L)
+                        var crTotal: Long? = null
+                        if (code == 206) {
+                            val cr = response.header("Content-Range")
+                            val crStart = cr?.substringAfter("bytes ", "")?.substringBefore("-", "")?.trim()?.toLongOrNull()
+                            crTotal = cr?.substringAfterLast("/", "")?.trim()?.toLongOrNull()
+                            if (crStart == null || crStart != offset || (crTotal != null && crTotal < offset)) {
+                                Log.w(TAG, "HTTP 206 Content-Range mismatch (expected start=$offset, header=$cr); resetting .part")
                                 partFile.delete()
                                 metaFile.delete()
                                 return DownloadAttemptResult.RETRYABLE
                             }
-                            output.write(buffer, 0, n)
-                            downloadedBytes += n
+                            if (crTotal != null && crTotal > 0L) {
+                                expectedTotal = crTotal
+                            }
+                        }
 
-                            if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
-                                Log.w(TAG, "Download aborted: exceeded 200 MB cap")
-                                partFile.delete()
-                                metaFile.delete()
+                        val body = response.body ?: return DownloadAttemptResult.RETRYABLE
+                        val bodyLen = body.contentLength()
+                        if (code == 200) {
+                            // Server ignored Range: restart cleanly from byte 0 and stream full body
+                            offset = 0L
+                            expectedTotal = if (bodyLen > 0L) bodyLen else -1L
+                            if (partFile.exists()) partFile.delete()
+                            if (metaFile.exists()) metaFile.delete()
+                            lastShown = 0f
+                            checkedSpaceAndCap = false
+                        } else if (expectedTotal <= 0L && bodyLen > 0L) {
+                            expectedTotal = if (offset <= Long.MAX_VALUE - bodyLen) offset + bodyLen else Long.MAX_VALUE
+                        }
+
+                        if (!checkedSpaceAndCap && expectedTotal > 0L) {
+                            if (expectedTotal > MAX_DOWNLOAD_BYTES) {
+                                Log.w(TAG, "Download rejected: size ($expectedTotal bytes) exceeds 200 MB cap")
                                 return DownloadAttemptResult.RETRYABLE
                             }
+                            val remainingToWrite = (expectedTotal - offset).coerceAtLeast(0L)
+                            val usable = storage.usableSpace
+                            val requiredSpace = if (remainingToWrite <= Long.MAX_VALUE - FREE_SPACE_BUFFER) {
+                                remainingToWrite + FREE_SPACE_BUFFER
+                            } else {
+                                Long.MAX_VALUE
+                            }
+                            if (remainingToWrite > 0L && usable < requiredSpace) {
+                                Log.w(TAG, "Not enough free storage space: $usable bytes free")
+                                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                                mainHandler.post {
+                                    android.widget.Toast.makeText(context.applicationContext, "Not enough free storage space for download", android.widget.Toast.LENGTH_LONG).show()
+                                }
+                                return DownloadAttemptResult.RETRYABLE
+                            }
+                            checkedSpaceAndCap = true
+                        }
 
-                            if (expectedTotal > 0) {
-                                val p = downloadedBytes.toFloat() / expectedTotal.toFloat()
-                                if (p - lastShown >= 0.01f) {
-                                    lastShown = p
-                                    setProgress(song.id, p)
+                        // Persist V:2 resume metadata atomically and keep ETag updated for subsequent chunks
+                        val respEtag = response.header("ETag")?.takeIf { it.isNotBlank() }
+                        if (respEtag != null) storedEtag = respEtag
+                        if (!appendMode || !metaFile.exists()) {
+                            val metaContent = buildString {
+                                appendLine("V:2")
+                                if (currentItag.isNotEmpty()) appendLine("ITAG:$currentItag")
+                                storedEtag?.let { appendLine("ETAG:$it") }
+                            }
+                            try { SafeAtomicFile.writeBytes(metaFile, metaContent.toByteArray(Charsets.UTF_8)) } catch (_: Exception) {}
+                        }
+
+                        var chunkWritten = 0L
+                        body.byteStream().use { input ->
+                            FileOutputStream(partFile, appendMode).use { output ->
+                                var n: Int
+                                while (input.read(buffer).also { n = it } != -1) {
+                                    if (pauseRequested.get()) {
+                                        return DownloadAttemptResult.RETRYABLE
+                                    }
+                                    if (clearEpoch.get() != epoch) {
+                                        partFile.delete()
+                                        metaFile.delete()
+                                        return DownloadAttemptResult.RETRYABLE
+                                    }
+                                    output.write(buffer, 0, n)
+                                    offset += n
+                                    chunkWritten += n
+
+                                    if (offset > MAX_DOWNLOAD_BYTES) {
+                                        Log.w(TAG, "Download aborted: exceeded 200 MB cap")
+                                        partFile.delete()
+                                        metaFile.delete()
+                                        return DownloadAttemptResult.RETRYABLE
+                                    }
+
+                                    if (expectedTotal > 0L) {
+                                        val p = offset.toFloat() / expectedTotal.toFloat()
+                                        if (p - lastShown >= 0.01f) {
+                                            lastShown = p
+                                            setProgress(song.id, p)
+                                        }
+                                    }
                                 }
                             }
                         }
+
+                        chunkRetries = 0
+                        if (code == 200) {
+                            if (expectedTotal > 0L && offset < expectedTotal) return DownloadAttemptResult.RETRYABLE
+                            expectedTotal = offset
+                            "DONE"
+                        } else {
+                            if (chunkWritten == 0L) {
+                                return DownloadAttemptResult.RETRYABLE
+                            }
+                            if (expectedTotal < 0L) {
+                                // Unknown total size on 206: finished when a chunk returns less than requested
+                                if (chunkWritten < CHUNK_SIZE_BYTES) {
+                                    expectedTotal = offset
+                                    "DONE"
+                                } else {
+                                    "NEXT"
+                                }
+                            } else if (offset >= expectedTotal) {
+                                "DONE"
+                            } else {
+                                "NEXT"
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (clearEpoch.get() == epoch && !pauseRequested.get() && chunkRetries < 1) {
+                        chunkRetries++
+                        Log.w(TAG, "Transient chunk error at offset $offset on ${resolved.tierId}: ${e.javaClass.simpleName} -> retrying chunk once")
+                        delay(500L)
+                        "NEXT"
+                    } else {
+                        Log.w(TAG, "Download attempt error on ${resolved.tierId}: ${e.javaClass.simpleName}")
+                        return DownloadAttemptResult.RETRYABLE
                     }
                 }
 
-                if (expectedTotal > 0 && downloadedBytes < expectedTotal) return DownloadAttemptResult.RETRYABLE
-                if (downloadedBytes == 0L) return DownloadAttemptResult.RETRYABLE
+                if (chunkResult == "DONE") break
             }
+
+            if (expectedTotal > 0L && offset < expectedTotal) return DownloadAttemptResult.RETRYABLE
+            if (offset == 0L) return DownloadAttemptResult.RETRYABLE
 
             // Phase 5.2: Validate audio file header magic bytes before registering download
             if (!isValidAudioHeader(partFile, expectedExtension = extension)) {
@@ -843,6 +898,7 @@ object DownloadManager {
             File(storage, "$cleanId.$otherExt.part").takeIf { it.exists() }?.delete()
             File(storage, "$cleanId.$otherExt.part.meta").takeIf { it.exists() }?.delete()
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Log.w(TAG, "Download attempt error on ${resolved.tierId}: ${e.javaClass.simpleName}")
             return DownloadAttemptResult.RETRYABLE
         }
@@ -983,14 +1039,46 @@ object DownloadManager {
         val remaining = loadPendingBatch(context)
         if (remaining.isEmpty()) {
             clearPendingBatch(context)
+            _pausedBatchCount.value = 0
             return 0
         }
         return downloadAll(context, remaining)
     }
 
+    /**
+     * Pauses in-flight downloads while preserving .part/.part.meta and pending_batch_queue.json
+     * so resuming picks back up from the last written byte.
+     */
+    fun pauseActiveDownloads(context: Context): Int {
+        val appContext = context.applicationContext
+        val jobsToCancel: List<Job>
+        val remaining: List<Song>
+        val myEpoch: Long
+        synchronized(this) {
+            myEpoch = clearEpoch.get()
+            pauseRequested.set(true)
+            remaining = _activeDownloadQueue.value.distinctBy { it.id }.filter { !isSongDownloaded(it.id) }
+            jobsToCancel = activeJobs.values.toList()
+            activeJobs.clear()
+            pendingIds.clear()
+            _downloadProgress.value = emptyMap()
+            _activeDownloadQueue.value = emptyList()
+            _pausedBatchCount.value = remaining.size
+        }
+        scope.launch {
+            if (clearEpoch.get() == myEpoch && pauseRequested.get()) {
+                savePendingBatch(appContext, remaining)
+            }
+        }
+        jobsToCancel.forEach { it.cancel() }
+        return remaining.size
+    }
+
     fun cancelActiveDownloads(context: Context? = null) {
         val jobsToCancel: List<Job>
         synchronized(this) {
+            pauseRequested.set(false)
+            _pausedBatchCount.value = 0
             clearEpoch.incrementAndGet()
             jobsToCancel = activeJobs.values.toList()
             activeJobs.clear()
@@ -1005,6 +1093,8 @@ object DownloadManager {
     fun clearAllDownloads(context: Context) {
         val jobsToCancel: List<Job>
         synchronized(this) {
+            pauseRequested.set(false)
+            _pausedBatchCount.value = 0
             clearEpoch.incrementAndGet()
             jobsToCancel = activeJobs.values.toList()
             activeJobs.clear()

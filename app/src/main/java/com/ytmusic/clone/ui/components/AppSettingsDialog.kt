@@ -452,6 +452,15 @@ fun AppSettingsDialog(
                 TextButton(
                     enabled = !isDownloadingUpdate,
                     onClick = {
+                        if (!AppUpdater.canInstallPackages(context)) {
+                            AppUpdater.openInstallPermissionSettings(context)
+                            Toast.makeText(
+                                context,
+                                "Allow 'Install unknown apps', then tap Update Now again.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            return@TextButton
+                        }
                         isDownloadingUpdate = true
                         updateStatusError = null
                         updateProgress = 0

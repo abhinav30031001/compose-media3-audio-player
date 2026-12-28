@@ -356,20 +356,32 @@ object AppUpdater {
         return if (matches) null else "APK signing certificate does not match trusted release key"
     }
 
+    fun canInstallPackages(context: Context): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            context.packageManager.canRequestPackageInstalls()
+    }
+
+    fun openInstallPermissionSettings(context: Context): Boolean {
+        return try {
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(settingsIntent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun launchInstall(context: Context, apkFile: File): InstallResult {
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                !context.packageManager.canRequestPackageInstalls()
-            ) {
-                val settingsIntent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${context.packageName}")
-                ).apply {
-                    if (context !is Activity) {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                }
-                context.startActivity(settingsIntent)
+            if (!canInstallPackages(context)) {
+                openInstallPermissionSettings(context)
                 return InstallResult.PermissionSettingsOpened
             }
 

@@ -40,7 +40,26 @@ class DownloadForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL_ALL) {
             DownloadManager.cancelActiveDownloads(this)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(NOTIF_ID)
             stopForegroundAndSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_PAUSE_ALL) {
+            val remaining = DownloadManager.pauseActiveDownloads(this)
+            if (remaining > 0) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(false)
+                }
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.notify(NOTIF_ID, buildPausedNotification(remaining))
+            } else {
+                stopForegroundAndSelf()
+            }
+            stopSelf()
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_RESUME_PENDING) {
@@ -62,7 +81,20 @@ class DownloadForegroundService : Service() {
                     .collect { (queue, progress) ->
                         if (queue.isEmpty()) {
                             lastKey = null
-                            stopForegroundAndSelf()
+                            val pausedRemaining = DownloadManager.pausedBatchCount.value
+                            if (pausedRemaining == 0) {
+                                stopForegroundAndSelf()
+                            } else {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                    stopForeground(STOP_FOREGROUND_DETACH)
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    stopForeground(false)
+                                }
+                                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                                nm?.notify(NOTIF_ID, buildPausedNotification(pausedRemaining))
+                                stopSelf()
+                            }
                         } else {
                             val current = queue.firstOrNull()
                             val pct = current?.id?.let { progress[it] } ?: progress.values.firstOrNull() ?: 0f
@@ -163,6 +195,56 @@ class DownloadForegroundService : Service() {
             .setOngoing(true)
             .setProgress(100, progressInt, progressInt <= 1)
             .setContentIntent(openIntent)
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "Pause",
+                PendingIntent.getService(
+                    this,
+                    2,
+                    Intent(this, DownloadForegroundService::class.java).apply {
+                        action = ACTION_PAUSE_ALL
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            )
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelIntent)
+            .build()
+    }
+
+    private fun buildPausedNotification(remaining: Int): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val resumeIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, DownloadForegroundService::class.java).apply {
+                action = ACTION_RESUME_PENDING
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val cancelIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, DownloadForegroundService::class.java).apply {
+                action = ACTION_CANCEL_ALL
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Downloads paused")
+            .setContentText("$remaining song${if (remaining == 1) "" else "s"} remaining")
+            .setOnlyAlertOnce(true)
+            .setOngoing(false)
+            .setAutoCancel(false)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_play, "Resume", resumeIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelIntent)
             .build()
     }
@@ -177,6 +259,7 @@ class DownloadForegroundService : Service() {
         private const val CHANNEL_ID = "ytmusic_downloads"
         private const val NOTIF_ID = 4091
         const val ACTION_CANCEL_ALL = "com.ytmusic.clone.ACTION_CANCEL_DOWNLOADS"
+        const val ACTION_PAUSE_ALL = "com.ytmusic.clone.ACTION_PAUSE_DOWNLOADS"
         const val ACTION_RESUME_PENDING = "com.ytmusic.clone.ACTION_RESUME_PENDING_DOWNLOADS"
 
         fun start(context: Context) {
