@@ -197,6 +197,21 @@ object MusicPlayerManager {
     private var currentVideoId: String? = null
     @Volatile private var activePlaySource: String? = null
     @Volatile private var lastOutcomeSongId: String? = null
+    @Volatile private var accumulatedListenMs: Long = 0L
+    @Volatile private var lastPlayingStartElapsedMs: Long = 0L
+
+    private fun flushAccumulatedListen(nowElapsed: Long = SystemClock.elapsedRealtime()) {
+        val started = lastPlayingStartElapsedMs
+        if (started > 0L) {
+            accumulatedListenMs += (nowElapsed - started).coerceIn(0L, 60L * 60L * 1000L)
+            lastPlayingStartElapsedMs = 0L
+        }
+    }
+
+    private fun resetAccumulatedListen() {
+        accumulatedListenMs = 0L
+        lastPlayingStartElapsedMs = 0L
+    }
     @Volatile private var lastOutcomeTs: Long = 0L
 
     fun setActivePlaySource(source: String?) {
@@ -1391,8 +1406,12 @@ object MusicPlayerManager {
                         acquireLocks(ctx)
                         ensureServiceAndNotification(ctx)
                     }
+                    if (lastPlayingStartElapsedMs == 0L) {
+                        lastPlayingStartElapsedMs = SystemClock.elapsedRealtime()
+                    }
                     startTrackingProgress()
                 } else {
+                    flushAccumulatedListen()
                     stopTrackingProgress()
                     saveState() // paused or stopped: remember the position
                     if (!_isBuffering.value && playJob?.isActive != true && exoPlayer?.playWhenReady != true) {
@@ -1453,14 +1472,22 @@ object MusicPlayerManager {
                         val dur = exoPlayer?.duration?.takeIf { it > 0L } ?: (endedSong.durationSeconds * 1000L)
                         val now = System.currentTimeMillis()
                         val dup = (lastOutcomeSongId == endedSong.id && now - lastOutcomeTs < 2_000L)
+                        flushAccumulatedListen()
+                        val actualPlayedMs = accumulatedListenMs.coerceAtMost(dur)
                         if (!dup && dur > 10_000L) {
                             lastOutcomeSongId = endedSong.id
                             lastOutcomeTs = now
-                            com.ytmusic.clone.data.local.TasteProfileStore.recordPlaybackOutcome(endedSong, dur, dur)
+                            com.ytmusic.clone.data.local.TasteProfileStore.recordPlaybackOutcome(endedSong, actualPlayedMs, dur, sleepTimerActive = _sleepTimerType.value != null)
                             activePlaySource?.let { src ->
-                                com.ytmusic.clone.data.local.TasteProfileStore.recordSourceOutcome(src, completed = true)
+                                val ratio = actualPlayedMs.toDouble() / dur.toDouble()
+                                if (ratio >= 0.75) {
+                                    com.ytmusic.clone.data.local.TasteProfileStore.recordSourceOutcome(src, completed = true)
+                                } else if (ratio < 0.65 && actualPlayedMs >= 5_000L) {
+                                    com.ytmusic.clone.data.local.TasteProfileStore.recordSourceOutcome(src, completed = false)
+                                }
                             }
                         }
+                        resetAccumulatedListen()
                     }
                     onTrackEnded()
                 }
@@ -1944,23 +1971,25 @@ object MusicPlayerManager {
         // Pause the previous track during transition WITHOUT clearing MediaItems,
         // so Media3 keeps the lockscreen notification and foreground service alive seamlessly.
         _currentSong.value?.let { prevSong ->
+            flushAccumulatedListen()
             val dur = exoPlayer?.duration?.takeIf { it > 0L } ?: (prevSong.durationSeconds * 1000L)
-            val pos = exoPlayer?.currentPosition ?: _currentPosition.value
+            val actualPlayedMs = accumulatedListenMs.coerceAtMost(dur)
             val now = System.currentTimeMillis()
             val duplicate = (lastOutcomeSongId == prevSong.id && now - lastOutcomeTs < 2_000L)
             if (!duplicate && dur > 10_000L) {
                 lastOutcomeSongId = prevSong.id
                 lastOutcomeTs = now
-                com.ytmusic.clone.data.local.TasteProfileStore.recordPlaybackOutcome(prevSong, pos, dur)
+                com.ytmusic.clone.data.local.TasteProfileStore.recordPlaybackOutcome(prevSong, actualPlayedMs, dur, sleepTimerActive = _sleepTimerType.value != null)
                 activePlaySource?.let { src ->
-                    val ratio = pos.toDouble() / dur.toDouble()
+                    val ratio = actualPlayedMs.toDouble() / dur.toDouble()
                     if (ratio >= 0.75) {
                         com.ytmusic.clone.data.local.TasteProfileStore.recordSourceOutcome(src, completed = true)
-                    } else if (ratio < 0.65) {
+                    } else if (ratio < 0.65 && actualPlayedMs >= 5_000L) {
                         com.ytmusic.clone.data.local.TasteProfileStore.recordSourceOutcome(src, completed = false)
                     }
                 }
             }
+            resetAccumulatedListen()
         }
         if (_currentSong.value?.id != song.id) {
             exoPlayer?.let { p ->
@@ -1969,9 +1998,11 @@ object MusicPlayerManager {
             _isPlaying.value = false
         }
         _currentSong.value = song
+        resetAccumulatedListen()
         resumePositionMs = 0L
         _currentPosition.value = startPositionMs
         LibraryStore.addToHistory(song)
+        com.ytmusic.clone.data.local.TasteProfileStore.updateAudioRoute(context)
         com.ytmusic.clone.data.local.TasteProfileStore.recordPlayStart(song)
         _isBuffering.value = true
         saveState(positionOverride = startPositionMs)

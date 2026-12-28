@@ -2,6 +2,8 @@ package com.ytmusic.clone.ui.components
 
 import android.content.Context
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -42,6 +44,40 @@ fun AppSettingsDialog(
     onOpenPitchSpeed: () -> Unit
 ) {
     val context = LocalContext.current
+    var showTasteBackupDialog by remember { mutableStateOf(false) }
+    val exportTasteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                val json = com.ytmusic.clone.data.local.TasteProfileStore.exportBackupJson()
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                }
+                Toast.makeText(context, "Taste profile exported", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(context, "Export failed", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val importTasteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val ok = com.ytmusic.clone.data.local.TasteProfileStore.importBackupJson(raw)
+                if (ok) {
+                    com.ytmusic.clone.data.network.RecommendationEngine.clearCache()
+                    Toast.makeText(context, "Taste profile restored", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Invalid taste backup file", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure {
+                Toast.makeText(context, "Import failed", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     var showDeveloperDiagnostics by remember { mutableStateOf(false) }
 
     val isNormEnabled by MusicPlayerManager.isNormalizationEnabledFlow.collectAsState()
@@ -185,6 +221,13 @@ fun AppSettingsDialog(
                     title = "Backup & Restore Library",
                     subtitle = "Export or restore playlists and liked songs via JSON",
                     onClick = onOpenBackupDialog
+                )
+
+                SettingsRowItem(
+                    icon = Icons.Default.Tune,
+                    title = "Backup & Restore Taste Profile",
+                    subtitle = "Export or restore taste history & rec metrics via JSON",
+                    onClick = { showTasteBackupDialog = true }
                 )
 
                 Spacer(modifier = Modifier.height(16.dp))
@@ -352,6 +395,33 @@ fun AppSettingsDialog(
             }
         }
     }
+    if (showTasteBackupDialog) {
+        AlertDialog(
+            onDismissRequest = { showTasteBackupDialog = false },
+            containerColor = YtSurface,
+            titleContentColor = YtTextPrimary,
+            textContentColor = YtTextSecondary,
+            title = { Text("Taste Profile Backup") },
+            text = { Text("Save or restore your local taste history and recommendation metrics as a single JSON file.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showTasteBackupDialog = false
+                    exportTasteLauncher.launch("ytmusic-taste-backup.json")
+                }) {
+                    Text("Export JSON", color = YtTextPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showTasteBackupDialog = false
+                    importTasteLauncher.launch(arrayOf("application/json", "text/plain"))
+                }) {
+                    Text("Import JSON", color = YtTextPrimary)
+                }
+            }
+        )
+    }
+
     if (showEraseAllConfirm) {
         AlertDialog(
             onDismissRequest = { showEraseAllConfirm = false },

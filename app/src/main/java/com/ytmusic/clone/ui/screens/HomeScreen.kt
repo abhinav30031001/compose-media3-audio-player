@@ -183,11 +183,16 @@ fun HomeScreen(
                 )
                 if (qpResult.isNotEmpty()) {
                     quickPicks = qpResult
-                    com.ytmusic.clone.data.local.TasteProfileStore.recordImpressions("quick_picks", qpResult.size)
                 }
 
                 val mappedSmart = smartSections.map { HomeFeedSection(it.title, it.query, it.songs, it.subtitle, it.sourceTag) }
-                mappedSmart.forEach { com.ytmusic.clone.data.local.TasteProfileStore.recordImpressions(it.sourceTag, it.songs.size) }
+                val shelfBatch = buildList {
+                    if (qpResult.isNotEmpty()) add("quick_picks" to qpResult.map { it.id })
+                    mappedSmart.forEach { add(it.sourceTag to it.songs.map { s -> s.id }) }
+                }
+                if (shelfBatch.isNotEmpty()) {
+                    com.ytmusic.clone.data.local.TasteProfileStore.recordShelfImpressions(shelfBatch)
+                }
                 val secResults = if (mappedSmart.size < 2) {
                     val item = moodSectionCatalog.firstOrNull()
                     catalogOffset = if (item != null) 1 else 0
@@ -539,7 +544,8 @@ fun HomeScreen(
                                 SongListItem(
                                     song = song,
                                     onClick = {
-                                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap("quick_picks")
+                                        val qpSlot = quickPicks.indexOfFirst { it.id == song.id }
+                                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap("quick_picks", song.id, qpSlot)
                                         MusicPlayerManager.setActivePlaySource("quick_picks")
                                         MusicPlayerManager.playSong(context, song, quickPicks)
                                         MusicPlayerManager.setFullPlayerExpanded(true)
@@ -678,7 +684,8 @@ fun HomeScreen(
                             }
                         }
                         SongRow(sectionDisplaySongs) { song ->
-                            com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag)
+                            val slot = sectionDisplaySongs.indexOfFirst { it.id == song.id }
+                            com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag, song.id, slot)
                             MusicPlayerManager.setActivePlaySource(section.sourceTag)
                             MusicPlayerManager.playSong(context, song, sectionDisplaySongs)
                             MusicPlayerManager.setFullPlayerExpanded(true)
@@ -686,7 +693,8 @@ fun HomeScreen(
                     }
                 } else {
                     SongRow(section.songs) { song ->
-                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag)
+                        val slot = section.songs.indexOfFirst { it.id == song.id }
+                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag, song.id, slot)
                         MusicPlayerManager.setActivePlaySource(section.sourceTag)
                         MusicPlayerManager.playSong(context, song, section.songs)
                         MusicPlayerManager.setFullPlayerExpanded(true)
@@ -748,7 +756,7 @@ fun HomeScreen(
         val suggestedArtists = remember(selectedLangs, liked, history) {
             val fromTaste = com.ytmusic.clone.data.local.TasteProfileStore.getTopArtists(8)
             val fromLibrary = (liked + history)
-                .map { com.ytmusic.clone.data.local.TasteProfileStore.primaryArtist(it.artist) }
+                .map { com.ytmusic.clone.data.local.TasteProfileStore.primaryArtist(it.artist, it.title) }
                 .filter { it.isNotBlank() && !it.equals("Unknown Artist", ignoreCase = true) }
                 .distinct()
                 .take(8)
@@ -871,7 +879,7 @@ fun HomeScreen(
                             val localPool = (
                                 suggestedArtists +
                                     com.ytmusic.clone.data.local.TasteProfileStore.getTopArtists(25) +
-                                    (liked + history).map { com.ytmusic.clone.data.local.TasteProfileStore.primaryArtist(it.artist) } +
+                                    (liked + history).map { com.ytmusic.clone.data.local.TasteProfileStore.primaryArtist(it.artist, it.title) } +
                                     listOf(
                                         "Arijit Singh", "Diljit Dosanjh", "AP Dhillon", "Karan Aujla", "Sidhu Moose Wala",
                                         "Shreya Ghoshal", "Pritam", "Atif Aslam", "Neha Kakkar", "Badshah", "Honey Singh",
