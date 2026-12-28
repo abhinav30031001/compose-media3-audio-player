@@ -696,7 +696,7 @@ fun HomeScreen(
                 )
             }
             item {
-                CompactSongGridRow(liked, currentSongId = currentSongId) { song ->
+                SongRow(liked, currentSongId = currentSongId) { song ->
                     MusicPlayerManager.playSong(context, song, liked)
                     MusicPlayerManager.setFullPlayerExpanded(true)
                 }
@@ -765,7 +765,7 @@ fun HomeScreen(
                                 }
                             }
                         }
-                        CompactSongGridRow(sectionDisplaySongs, currentSongId = currentSongId) { song ->
+                        SongRow(sectionDisplaySongs, currentSongId = currentSongId) { song ->
                             val slot = sectionDisplaySongs.indexOfFirst { it.id == song.id }
                             com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag, song.id, slot)
                             MusicPlayerManager.setActivePlaySource(section.sourceTag)
@@ -773,16 +773,8 @@ fun HomeScreen(
                             MusicPlayerManager.setFullPlayerExpanded(true)
                         }
                     }
-                } else if (section.sourceTag == "more_like") {
-                    SongRow(section.songs, currentSongId = currentSongId) { song ->
-                        val slot = section.songs.indexOfFirst { it.id == song.id }
-                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag, song.id, slot)
-                        MusicPlayerManager.setActivePlaySource(section.sourceTag)
-                        MusicPlayerManager.playSong(context, song, section.songs)
-                        MusicPlayerManager.setFullPlayerExpanded(true)
-                    }
                 } else {
-                    CompactSongGridRow(section.songs, currentSongId = currentSongId) { song ->
+                    SongRow(section.songs, currentSongId = currentSongId) { song ->
                         val slot = section.songs.indexOfFirst { it.id == song.id }
                         com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag, song.id, slot)
                         MusicPlayerManager.setActivePlaySource(section.sourceTag)
@@ -1084,7 +1076,7 @@ private fun SectionHeader(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 10.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
