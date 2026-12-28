@@ -238,7 +238,12 @@ object RecommendationEngine {
             val rawAffinityNorm = (kotlin.math.tanh((rawAffinity - 10.0) / 25.0) * 0.5 + 0.5).coerceIn(0.0, 1.0)
             val interactions = if (artistKey.isNotBlank()) TasteProfileStore.getArtistInteractionCount(artistKey) else 0
             val confidence = (interactions / 3.0).coerceIn(0.0, 1.0)
-            val affinityNorm = 0.5 + (rawAffinityNorm - 0.5) * confidence
+            val isColdStartPick = artistKey.isNotBlank() && TasteProfileStore.isColdStartArtist(artistKey)
+            val affinityNorm = if (isColdStartPick && rawAffinity >= 0.0) {
+                maxOf(0.5 + (rawAffinity / 25.0).coerceAtMost(0.45), 0.5 + (rawAffinityNorm - 0.5) * confidence).coerceIn(0.0, 1.0)
+            } else {
+                0.5 + (rawAffinityNorm - 0.5) * confidence
+            }
             val banditNorm = if (artistKey.isNotBlank()) (TasteProfileStore.getArmBanditScore(artistKey) / 1.5).coerceIn(0.0, 1.0) else 0.5
             val rawLang = TasteProfileStore.getLanguageAffinity(feat.language, nowMs)
             val langNorm = (kotlin.math.tanh((rawLang - 4.0) / 10.0) * 0.5 + 0.5).coerceIn(0.0, 1.0)
