@@ -1,5 +1,6 @@
 package com.ytmusic.clone.data.network
 
+import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
 import okhttp3.Dns
 import okhttp3.HttpUrl
@@ -131,6 +132,8 @@ object SafeDns : Dns {
  *  5. Injectable checker, dns, connectionSpecs, and followSslRedirects for testing without global flags.
  */
 object SecureHttp {
+    private val sharedConnectionPool = ConnectionPool(5, 5, TimeUnit.MINUTES)
+
     fun newBuilder(
         scope: PolicyScope = PolicyScope.ALL,
         checker: (HttpUrl) -> Boolean = { UrlPolicy.isAllowed(it, scope) },
@@ -150,6 +153,7 @@ object SecureHttp {
         }
 
         return OkHttpClient.Builder()
+            .connectionPool(sharedConnectionPool)
             .dns(guardedDns)
             .connectionSpecs(connectionSpecs)
             .callTimeout(if (scope == PolicyScope.STREAM) 180L else 60L, TimeUnit.SECONDS)

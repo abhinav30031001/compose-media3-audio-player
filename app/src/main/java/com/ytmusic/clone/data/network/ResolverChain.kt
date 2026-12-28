@@ -59,7 +59,9 @@ class ResolverChain(
         progressiveOnly: Boolean = false,
         recordBreaker: Boolean = true,
         skipVideoMemory: Boolean = false,
-        forceFreshPlayer: Boolean = false
+        forceFreshPlayer: Boolean = false,
+        allowOpenFallback: Boolean = true,
+        onTierWideReason: ((String) -> Unit)? = null
     ): Resolved? {
         val candidateResolvers = if (progressiveOnly) {
             resolvers.filter { it.isProgressive }
@@ -112,8 +114,8 @@ class ResolverChain(
                     if (recordBreaker) {
                         // Record failure on each eligible shared resolver (already-OPEN tiers aren't double-penalized)
                         eligibleSharedResolvers.forEach { circuitBreaker.recordFailure(it.id) }
-                        VisionOsPlayerClient.recordTierWideFailure()
                     }
+                    onTierWideReason?.invoke(playerResult.reason)
                     DiagnosticLogger.log("shared_player", "TIER_WIDE_FAIL", "Player API TierWide failure: ${playerResult.reason}")
                     // If no independent resolvers exist, abort now
                     if (candidateResolvers.none { !it.requiresSharedPlayer }) {
@@ -221,6 +223,7 @@ class ResolverChain(
                     }
 
                     is ResolveResult.TierWide -> {
+                        onTierWideReason?.invoke(resolveResult.reason)
                         if (recordBreaker) {
                             circuitBreaker.recordFailure(tierId)
                             recordTierWideFailure(tierId)
@@ -260,7 +263,7 @@ class ResolverChain(
 
         // 5. Amendment 7: Least-recently-failed fallback
         // If all tiers were skipped or blocked (and not VideoSpecific), allow max one fallback attempt.
-        if (!encounteredVideoSpecific && recordBreaker) {
+        if (allowOpenFallback && !encounteredVideoSpecific && recordBreaker) {
             val eligibleTiers = candidateResolvers
                 .map { it.id }
                 .filter { tierId ->

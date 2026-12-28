@@ -39,9 +39,12 @@ class DownloadForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL_ALL) {
-            DownloadManager.cancelActiveDownloads()
+            DownloadManager.cancelActiveDownloads(this)
             stopForegroundAndSelf()
             return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_RESUME_PENDING) {
+            DownloadManager.resumePendingBatch(this)
         }
 
         val initialQueue = DownloadManager.activeDownloadQueue.value
@@ -51,18 +54,26 @@ class DownloadForegroundService : Service() {
         if (!observerStarted) {
             observerStarted = true
             serviceScope.launch {
+                var lastKey: Triple<Int, String?, Int>? = null
                 combine(
                     DownloadManager.activeDownloadQueue,
                     DownloadManager.downloadProgress
                 ) { queue, progress -> Pair(queue, progress) }
                     .collect { (queue, progress) ->
                         if (queue.isEmpty()) {
+                            lastKey = null
                             stopForegroundAndSelf()
                         } else {
                             val current = queue.firstOrNull()
-                            val notif = buildNotification(queue.size, current?.title, progress, current?.id)
-                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                            nm?.notify(NOTIF_ID, notif)
+                            val pct = current?.id?.let { progress[it] } ?: progress.values.firstOrNull() ?: 0f
+                            val progressInt = (pct * 100f).toInt().coerceIn(0, 100)
+                            val key = Triple(queue.size, current?.id, progressInt)
+                            if (key != lastKey) {
+                                lastKey = key
+                                val notif = buildNotification(queue.size, current?.title, progress, current?.id)
+                                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                                nm?.notify(NOTIF_ID, notif)
+                            }
                         }
                     }
             }
@@ -166,6 +177,7 @@ class DownloadForegroundService : Service() {
         private const val CHANNEL_ID = "ytmusic_downloads"
         private const val NOTIF_ID = 4091
         const val ACTION_CANCEL_ALL = "com.ytmusic.clone.ACTION_CANCEL_DOWNLOADS"
+        const val ACTION_RESUME_PENDING = "com.ytmusic.clone.ACTION_RESUME_PENDING_DOWNLOADS"
 
         fun start(context: Context) {
             try {

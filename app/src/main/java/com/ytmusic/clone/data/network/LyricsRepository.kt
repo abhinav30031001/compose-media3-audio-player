@@ -1,7 +1,10 @@
 package com.ytmusic.clone.data.network
 
+import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
+import com.ytmusic.clone.data.local.SafeAtomicFile
+import java.io.File
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.ytmusic.clone.data.model.LyricLine
@@ -29,9 +32,81 @@ object LyricsRepository {
     private val cache = object : LinkedHashMap<String, LyricsResult>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LyricsResult>?): Boolean = size > 30
     }
+    @Volatile private var diskCacheDir: File? = null
+
+    fun init(context: Context) {
+        val dir = File(context.applicationContext.noBackupFilesDir, "offline_lyrics")
+        if (!dir.exists()) dir.mkdirs()
+        diskCacheDir = dir
+    }
+
+    private fun lyricFileFor(videoId: String): File? {
+        val dir = diskCacheDir ?: return null
+        val cleanId = videoId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+        if (cleanId.isEmpty()) return null
+        return File(dir, "$cleanId.lyrics.json")
+    }
+
+    private fun loadFromDisk(videoId: String): LyricsResult.Found? {
+        val file = lyricFileFor(videoId) ?: return null
+        if (!file.exists()) return null
+        return try {
+            val raw = file.readText(Charsets.UTF_8)
+            val parsed = gson.fromJson(raw, LyricsResult.Found::class.java)
+            if (parsed != null && (parsed.lines.isNotEmpty() || parsed.text.isNotBlank())) parsed else null
+        } catch (e: Exception) {
+            Log.d(TAG, "Failed to read cached lyrics for $videoId: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun saveToDisk(videoId: String, result: LyricsResult.Found) {
+        val file = lyricFileFor(videoId) ?: return
+        try {
+            val json = gson.toJson(result)
+            SafeAtomicFile.writeBytes(file, json.toByteArray(Charsets.UTF_8))
+        } catch (e: Exception) {
+            Log.d(TAG, "Failed to cache lyrics for $videoId: ${e.javaClass.simpleName}")
+        }
+    }
+
+    fun removeCached(videoId: String) {
+        synchronized(cache) { cache.remove(videoId) }
+        try {
+            lyricFileFor(videoId)?.takeIf { it.exists() }?.delete()
+        } catch (_: Exception) {}
+    }
+
+    fun clearDiskCache() {
+        synchronized(cache) { cache.clear() }
+        try {
+            diskCacheDir?.listFiles()?.forEach { if (it.isFile) it.delete() }
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Best-effort prefetch and save lyrics to disk for offline playback.
+     * Pass [lrcLibOnly] = true during batch downloads to avoid firing extra InnerTube requests.
+     */
+    suspend fun cacheForOffline(song: Song, durationMs: Long = 0L, lrcLibOnly: Boolean = false) {
+        if (loadFromDisk(song.id) != null) return
+        val res = if (lrcLibOnly) {
+            fetchFromLrcLib(song.title, song.artist, durationMs)
+        } else {
+            get(song, durationMs)
+        }
+        if (res is LyricsResult.Found) {
+            synchronized(cache) { cache[song.id] = res }
+            saveToDisk(song.id, res)
+        }
+    }
 
     suspend fun get(song: Song, durationMs: Long = 0L): LyricsResult {
         synchronized(cache) { cache[song.id] }?.let { return it }
+        loadFromDisk(song.id)?.let { disk ->
+            synchronized(cache) { cache[song.id] = disk }
+            return disk
+        }
 
         // 1. Query LRCLIB for exact millisecond-synchronized LRC lyrics (direct + search fallback)
         val lrcResult = fetchFromLrcLib(song.title, song.artist, durationMs)
@@ -58,6 +133,10 @@ object LyricsRepository {
 
     suspend fun get(videoId: String): LyricsResult {
         synchronized(cache) { cache[videoId] }?.let { return it }
+        loadFromDisk(videoId)?.let { disk ->
+            synchronized(cache) { cache[videoId] = disk }
+            return disk
+        }
         val result = YouTubeExtractor.fetchLyrics(videoId, 0L)
         if (result !is LyricsResult.Error) synchronized(cache) { cache[videoId] = result }
         return result

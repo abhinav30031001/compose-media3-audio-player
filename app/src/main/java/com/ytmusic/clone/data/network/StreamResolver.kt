@@ -175,7 +175,7 @@ internal object VisionOsPlayerClient {
         synchronized(playerCache) {
             val cached = playerCache[videoId]
             val now = System.currentTimeMillis()
-            if (!forceFresh && cached != null && (now - cached.timestampMs) < 15_000L) {
+            if (!forceFresh && cached != null && (now - cached.timestampMs) < 5L * 60_000L && isCachedPlayerUrlFresh(cached.json, now / 1000L)) {
                 return@withContext PlayerQueryResult.Success(cached.json, cached.cpn)
             }
         }
@@ -189,6 +189,16 @@ internal object VisionOsPlayerClient {
             }
         }
         result
+    }
+
+    private fun isCachedPlayerUrlFresh(json: JsonObject, nowSec: Long, minRemainingSec: Long = 120L): Boolean {
+        val adaptive = json.getAsJsonObject("streamingData")?.getAsJsonArray("adaptiveFormats") ?: return true
+        for (el in adaptive) {
+            val url = el.asJsonObject?.get("url")?.asString ?: continue
+            val exp = url.toHttpUrlOrNull()?.queryParameter("expire")?.toLongOrNull() ?: continue
+            return (exp - nowSec) >= minRemainingSec
+        }
+        return true
     }
 
     fun invalidateCache(videoId: String? = null) {
@@ -420,6 +430,7 @@ object VisionOsProgressiveResolver : StreamResolver {
             val req = Request.Builder()
                 .url(streamUrl)
                 .header("User-Agent", VisionOsProfile.USER_AGENT)
+                .header("Accept-Encoding", "identity")
                 .header("Range", "bytes=$start-$end")
                 .get()
                 .build()

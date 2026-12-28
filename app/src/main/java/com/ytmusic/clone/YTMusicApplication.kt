@@ -23,6 +23,7 @@ class YTMusicApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         ExtractorPrefs.init(this)
         DownloadManager.init(this)
+        com.ytmusic.clone.data.network.LyricsRepository.init(this)
         LibraryStore.init(this)
         com.ytmusic.clone.data.local.TasteProfileStore.init(this)
         PlayerStateStore.init(this)
