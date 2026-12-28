@@ -2002,7 +2002,7 @@ object MusicPlayerManager {
         resumePositionMs = 0L
         _currentPosition.value = startPositionMs
         LibraryStore.addToHistory(song)
-        com.ytmusic.clone.data.local.TasteProfileStore.updateAudioRoute(context)
+        ctx?.let { com.ytmusic.clone.data.local.TasteProfileStore.updateAudioRoute(it) }
         com.ytmusic.clone.data.local.TasteProfileStore.recordPlayStart(song)
         _isBuffering.value = true
         saveState(positionOverride = startPositionMs)
