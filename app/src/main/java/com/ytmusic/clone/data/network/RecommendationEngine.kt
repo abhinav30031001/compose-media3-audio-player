@@ -562,8 +562,8 @@ object RecommendationEngine {
                         }.getOrDefault(emptyList())
                     } else emptyList()
                     val combined = (moodPool + personalPool).filter { !recentBlock.contains(it.id) }
-                    val ranked = rankAndDiversify(combined, maxPerArtist = 1, limit = 16, nowMs = now)
-                    if (ranked.isNotEmpty()) ranked else rankAndDiversify(moodPool, maxPerArtist = 1, limit = 16, nowMs = now)
+                    val ranked = rankAndDiversify(combined, maxPerArtist = 1, limit = 20, nowMs = now)
+                    if (ranked.isNotEmpty()) ranked else rankAndDiversify(moodPool, maxPerArtist = 1, limit = 20, nowMs = now)
                 } else if (anchorSeed != null) {
                     val discoveryQuery = dynamicDiscovery[rotation % dynamicDiscovery.size]
                     val radioDeferred = async {
@@ -610,13 +610,13 @@ object RecommendationEngine {
                         candidates = radioDeferred.await().filter { !recentBlock.contains(it.id) },
                         seedArtist = anchorSeed.artist,
                         maxPerArtist = 1,
-                        limit = 8,
+                        limit = 10,
                         nowMs = now
                     )
                     val discoveryTracks = rankAndDiversify(
                         candidates = discoveryDeferred.await().filter { !recentBlock.contains(it.id) },
                         maxPerArtist = 1,
-                        limit = 8,
+                        limit = 10,
                         nowMs = now
                     )
                     val recentHistIds = history.take(6).map { it.id }.toSet()
@@ -632,7 +632,7 @@ object RecommendationEngine {
                         discoveryTracks.getOrNull(i)?.let { blended.add(it) }
                         if (i % 2 == 0) libraryGems.getOrNull(i / 2)?.let { blended.add(it) }
                     }
-                    val finalQp = rankAndDiversify(blended, maxPerArtist = 1, limit = 16, nowMs = now, useGraphRank = false, applyImpressionPenalty = true, mode = mode)
+                    val finalQp = rankAndDiversify(blended, maxPerArtist = 1, limit = 20, nowMs = now, useGraphRank = false, applyImpressionPenalty = true, mode = mode)
                     if (finalQp.size >= 6) {
                         synchronized(stateLock) {
                             finalQp.forEach {
@@ -647,17 +647,17 @@ object RecommendationEngine {
                         }
                         finalQp
                     } else {
-                        rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 16, nowMs = now, applyImpressionPenalty = true)
+                        rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 20, nowMs = now, applyImpressionPenalty = true)
                     }
                 } else {
                     val discoveryQuery = dynamicDiscovery[rotation % dynamicDiscovery.size]
                     val fresh = rankAndDiversify(
                         apiSemaphore.withPermit { YouTubeExtractor.searchSongs(discoveryQuery) }.filter { !recentBlock.contains(it.id) },
                         maxPerArtist = 1,
-                        limit = 16,
+                        limit = 20,
                         nowMs = now
                     )
-                    if (fresh.isNotEmpty()) fresh else rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 16, nowMs = now, applyImpressionPenalty = true)
+                    if (fresh.isNotEmpty()) fresh else rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 20, nowMs = now, applyImpressionPenalty = true)
                 }
             }
 
@@ -735,7 +735,7 @@ object RecommendationEngine {
                             ownRaw.getOrNull(i)?.let { combined.add(it) }
                             simRaw.getOrNull(i)?.let { combined.add(it) }
                         }
-                        val clean = rankAndDiversify(combined, maxPerArtist = 3, limit = 12, nowMs = now, mode = RecMode.COMFORT)
+                        val clean = rankAndDiversify(combined, maxPerArtist = 3, limit = 18, nowMs = now, mode = RecMode.COMFORT)
                         if (clean.isNotEmpty()) {
                             SmartFeedSection(
                                 title = "$featuredArtist Mix",
@@ -754,7 +754,7 @@ object RecommendationEngine {
                     async {
                         val q = languageQueryHint(dominantLang)
                         val raw = apiSemaphore.withPermit { delay(140L); YouTubeExtractor.searchSongs(q) }
-                        val clean = rankAndDiversify(raw, maxPerArtist = 2, limit = 12, nowMs = now, applyImpressionPenalty = true)
+                        val clean = rankAndDiversify(raw, maxPerArtist = 2, limit = 18, nowMs = now, applyImpressionPenalty = true)
                         if (clean.isNotEmpty()) {
                             SmartFeedSection(
                                 title = "${languageLabel(dominantLang)} Mix",
@@ -786,14 +786,74 @@ object RecommendationEngine {
                     }
                 }
                 val todTask = async {
-                    val clean = rankAndDiversify(apiSemaphore.withPermit { delay(150L); YouTubeExtractor.searchSongs(todQuery) }, maxPerArtist = 2, limit = 12, nowMs = now, applyImpressionPenalty = true)
+                    val clean = rankAndDiversify(apiSemaphore.withPermit { delay(150L); YouTubeExtractor.searchSongs(todQuery) }, maxPerArtist = 2, limit = 18, nowMs = now, applyImpressionPenalty = true)
                     if (clean.isNotEmpty()) SmartFeedSection(todTitle, todQuery, clean, todSub, "time_of_day") else null
                 }
 
+                val moreLikeTask = if (anchorSeed != null) {
+                    async {
+                        runCatching {
+                            val sim = apiSemaphore.withPermit {
+                                delay(160L)
+                                YouTubeExtractor.fetchSimilarSongs(anchorSeed.id, anchorSeed.artist, maxPages = 1)
+                            }.filter { it.id != anchorSeed.id }
+                            val clean = rankAndDiversify(sim, seedArtist = anchorSeed.artist, maxPerArtist = 2, limit = 16, nowMs = now, applyImpressionPenalty = true)
+                            if (clean.size >= 4) {
+                                SmartFeedSection(
+                                    title = "More like ${anchorSeed.title.take(26)}",
+                                    query = anchorSeed.title,
+                                    songs = clean,
+                                    subtitle = "BECAUSE YOU PLAYED",
+                                    sourceTag = "more_like"
+                                )
+                            } else null
+                        }.getOrNull()
+                    }
+                } else null
+
+                val secondArtist = if (topArtists.size >= 2) topArtists[(rotation + 1) % topArtists.size] else null
+                val secondArtistTask = if (secondArtist != null && secondArtist != featuredArtist) {
+                    async {
+                        runCatching {
+                            val ownRaw = apiSemaphore.withPermit { delay(170L); YouTubeExtractor.searchSongs("$secondArtist official audio") }
+                            val clean = rankAndDiversify(ownRaw, maxPerArtist = 3, limit = 18, nowMs = now, mode = RecMode.COMFORT)
+                            if (clean.size >= 4) {
+                                SmartFeedSection(
+                                    title = "$secondArtist Mix",
+                                    query = "$secondArtist official audio",
+                                    songs = clean,
+                                    subtitle = "ARTIST MIX",
+                                    sourceTag = "artist_shelf_2"
+                                )
+                            } else null
+                        }.getOrNull()
+                    }
+                } else null
+
                 chosenArtistsTask?.await()?.let { builtSections.add(0, it) }
+                moreLikeTask?.await()?.let { builtSections.add(it) }
                 artistTask?.await()?.let { builtSections.add(it) }
+                secondArtistTask?.await()?.let { builtSections.add(it) }
                 langTask?.await()?.let { builtSections.add(it) }
                 todTask.await()?.let { builtSections.add(it) }
+
+                if (builtSections.size < 4) {
+                    runCatching {
+                        val charts = apiSemaphore.withPermit { YouTubeExtractor.fetchBrowseCharts() }
+                        val clean = rankAndDiversify(charts, maxPerArtist = 2, limit = 18, nowMs = now, applyImpressionPenalty = true)
+                        if (clean.size >= 4) {
+                            builtSections.add(
+                                SmartFeedSection(
+                                    title = "Trending Now",
+                                    query = "top hits official audio",
+                                    songs = clean,
+                                    subtitle = "CHARTS",
+                                    sourceTag = "trending_charts"
+                                )
+                            )
+                        }
+                    }
+                }
             } else {
                 // Taste-aware Mood shelf: blend mood with user's top artist
                 val moodArtist = topArtists.firstOrNull()

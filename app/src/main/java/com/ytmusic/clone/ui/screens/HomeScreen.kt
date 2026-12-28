@@ -3,7 +3,11 @@ package com.ytmusic.clone.ui.screens
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import android.widget.Toast
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -244,13 +248,57 @@ fun HomeScreen(
         }
     }
 
-    LazyColumn(
-        state = listState,
+    val currentSong by MusicPlayerManager.currentSong.collectAsState()
+    val currentSongId = currentSong?.id
+    val jumpBackIn = remember(history, liked, selectedMood) {
+        if (selectedMood == null) (history + liked).distinctBy { it.id }.take(4) else emptyList()
+    }
+    val liftQueue = remember(quickPicks, liked, loadedSections, selectedMood) {
+        if (selectedMood == null) {
+            val pool = (quickPicks + liked + loadedSections.flatMap { it.songs }).distinctBy { it.id }
+            com.ytmusic.clone.data.network.RecommendationEngine.buildMoodLiftQueue(pool, limit = 5)
+        } else emptyList()
+    }
+
+    val topMoodTint = remember(selectedMood) {
+        when (selectedMood) {
+            "Energize" -> Color(0xFF3A1A10)
+            "Workout" -> Color(0xFF3A0F14)
+            "Relax" -> Color(0xFF102A2E)
+            "Focus" -> Color(0xFF142038)
+            "Commute" -> Color(0xFF281B36)
+            "Sad" -> Color(0xFF171C2E)
+            else -> {
+                when (com.ytmusic.clone.data.local.TasteProfileStore.getCurrentTimeBucket()) {
+                    "MORNING" -> Color(0xFF2F2112)
+                    "AFTERNOON" -> Color(0xFF11252B)
+                    "EVENING" -> Color(0xFF2A1828)
+                    else -> Color(0xFF1D1530)
+                }
+            }
+        }
+    }
+
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .background(YtBackground),
-        contentPadding = PaddingValues(bottom = 16.dp)
+            .background(YtBackground)
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(260.dp)
+                .background(
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        colors = listOf(topMoodTint, Color.Transparent)
+                    )
+                )
+        )
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 16.dp)
+        ) {
         // App Bar
         item {
             Row(
@@ -327,7 +375,8 @@ fun HomeScreen(
                     modifier = Modifier
                         .padding(end = 8.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(if (isAllSelected) YtPrimaryRed else YtChipBackground)
+                        .background(if (isAllSelected) YtPrimaryRed else YtChipBackground.copy(alpha = 0.82f))
+                        .border(0.75.dp, if (isAllSelected) Color.Transparent else Color.White.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
                         .clickable { selectedMood = null }
                         .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
@@ -345,7 +394,8 @@ fun HomeScreen(
                         modifier = Modifier
                             .padding(end = 8.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (isSelected) YtPrimaryRed else YtChipBackground)
+                            .background(if (isSelected) YtPrimaryRed else YtChipBackground.copy(alpha = 0.82f))
+                            .border(0.75.dp, if (isSelected) Color.Transparent else Color.White.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
                             .clickable {
                                 selectedMood = if (isSelected) null else label
                             }
@@ -395,7 +445,7 @@ fun HomeScreen(
                         .clip(RoundedCornerShape(16.dp))
                         .background(
                             androidx.compose.ui.graphics.Brush.linearGradient(
-                                colors = listOf(Color(0xFF3E1824), Color(0xFF1E2235), Color(0xFF141414))
+                                colors = listOf(Color(0xFF231D3B), Color(0xFF171E30), Color(0xFF121212))
                             )
                         )
                         .clickable {
@@ -467,6 +517,22 @@ fun HomeScreen(
             }
         }
 
+        // Jump Back In (2x2 instant local compact tile grid)
+        if (jumpBackIn.size >= 2) {
+            item(key = "jump_back_in") {
+                JumpBackInGrid(
+                    songs = jumpBackIn,
+                    currentSongId = currentSongId,
+                    onPlay = { song ->
+                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap("jump_back_in", song.id, jumpBackIn.indexOfFirst { it.id == song.id })
+                        MusicPlayerManager.setActivePlaySource("jump_back_in")
+                        MusicPlayerManager.playSong(context, song, jumpBackIn)
+                        MusicPlayerManager.setFullPlayerExpanded(true)
+                    }
+                )
+            }
+        }
+
         // Quick Picks Header (YT Music Style)
         item {
             Row(
@@ -486,7 +552,7 @@ fun HomeScreen(
                     )
                     Text(
                         text = if (selectedMood != null) "Quick picks • $selectedMood" else "Quick picks",
-                        fontSize = 24.sp,
+                        fontSize = 22.sp,
                         color = YtTextPrimary,
                         fontWeight = FontWeight.Bold
                     )
@@ -595,10 +661,25 @@ fun HomeScreen(
                 )
             }
             item {
-                SongRow(history) { song ->
+                CompactSongGridRow(history, currentSongId = currentSongId) { song ->
                     MusicPlayerManager.playSong(context, song, history)
                     MusicPlayerManager.setFullPlayerExpanded(true)
                 }
+            }
+        }
+
+        // Lift Your Mood (5-track energy bridge using existing buildMoodLiftQueue)
+        if (liftQueue.size >= 5) {
+            item(key = "mood_lift_card") {
+                MoodLiftCard(
+                    songs = liftQueue,
+                    onPlay = {
+                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap("mood_lift")
+                        MusicPlayerManager.setActivePlaySource("mood_lift")
+                        MusicPlayerManager.playSong(context, liftQueue.first(), liftQueue)
+                        MusicPlayerManager.setFullPlayerExpanded(true)
+                    }
+                )
             }
         }
 
@@ -615,7 +696,7 @@ fun HomeScreen(
                 )
             }
             item {
-                SongRow(liked) { song ->
+                CompactSongGridRow(liked, currentSongId = currentSongId) { song ->
                     MusicPlayerManager.playSong(context, song, liked)
                     MusicPlayerManager.setFullPlayerExpanded(true)
                 }
@@ -668,8 +749,9 @@ fun HomeScreen(
                                     val selected = chosenArtistFilter == artistName
                                     Box(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(16.dp))
-                                            .background(if (selected) YtPrimaryRed else YtChipBackground)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (selected) YtPrimaryRed else YtChipBackground.copy(alpha = 0.82f))
+                                            .border(0.75.dp, if (selected) Color.Transparent else Color.White.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
                                             .clickable { chosenArtistFilter = artistName }
                                             .padding(horizontal = 12.dp, vertical = 6.dp)
                                     ) {
@@ -683,7 +765,7 @@ fun HomeScreen(
                                 }
                             }
                         }
-                        SongRow(sectionDisplaySongs) { song ->
+                        CompactSongGridRow(sectionDisplaySongs, currentSongId = currentSongId) { song ->
                             val slot = sectionDisplaySongs.indexOfFirst { it.id == song.id }
                             com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag, song.id, slot)
                             MusicPlayerManager.setActivePlaySource(section.sourceTag)
@@ -691,8 +773,16 @@ fun HomeScreen(
                             MusicPlayerManager.setFullPlayerExpanded(true)
                         }
                     }
+                } else if (section.sourceTag == "more_like") {
+                    SongRow(section.songs, currentSongId = currentSongId) { song ->
+                        val slot = section.songs.indexOfFirst { it.id == song.id }
+                        com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag, song.id, slot)
+                        MusicPlayerManager.setActivePlaySource(section.sourceTag)
+                        MusicPlayerManager.playSong(context, song, section.songs)
+                        MusicPlayerManager.setFullPlayerExpanded(true)
+                    }
                 } else {
-                    SongRow(section.songs) { song ->
+                    CompactSongGridRow(section.songs, currentSongId = currentSongId) { song ->
                         val slot = section.songs.indexOfFirst { it.id == song.id }
                         com.ytmusic.clone.data.local.TasteProfileStore.recordTap(section.sourceTag, song.id, slot)
                         MusicPlayerManager.setActivePlaySource(section.sourceTag)
@@ -719,6 +809,7 @@ fun HomeScreen(
                     )
                 }
             }
+        }
         }
     }
 
@@ -993,7 +1084,7 @@ private fun SectionHeader(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 12.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1035,51 +1126,338 @@ private fun SectionHeader(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SongRow(songs: List<Song>, onPlay: (Song) -> Unit) {
+private fun SongRow(songs: List<Song>, currentSongId: String? = null, onPlay: (Song) -> Unit) {
+    val homeThumbReqCtx = androidx.compose.ui.platform.LocalContext.current
     LazyRow(
         contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         items(songs) { song ->
-            Column(
-                modifier = Modifier
-                    .width(140.dp)
-                    .clickable { onPlay(song) }
-            ) {
-                val homeThumbReqCtx = androidx.compose.ui.platform.LocalContext.current
-            val homeThumbReq = androidx.compose.runtime.remember(song.thumbnailUrl) {
-                coil.request.ImageRequest.Builder(homeThumbReqCtx)
-                    .data(song.thumbnailUrl)
-                    .size(420, 420)
-                    .allowRgb565(true)
-                    .build()
-            }
-            AsyncImage(
-                model = homeThumbReq,
-                    contentDescription = song.title,
-                    contentScale = ContentScale.Crop,
+            val isCurrent = currentSongId != null && currentSongId == song.id
+            var showMenu by remember(song.id) { mutableStateOf(false) }
+            Box(modifier = Modifier.width(140.dp)) {
+                Column(
                     modifier = Modifier
-                        .size(140.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = song.title,
-                    color = YtTextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = song.artist,
-                    color = YtTextSecondary,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                        .fillMaxWidth()
+                        .combinedClickable(
+                            onClick = { onPlay(song) },
+                            onLongClick = { showMenu = true }
+                        )
+                ) {
+                    val homeThumbReq = androidx.compose.runtime.remember(song.thumbnailUrl) {
+                        coil.request.ImageRequest.Builder(homeThumbReqCtx)
+                            .data(song.thumbnailUrl)
+                            .size(420, 420)
+                            .allowRgb565(true)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = homeThumbReq,
+                        contentDescription = song.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(140.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(
+                                width = if (isCurrent) 1.dp else 0.75.dp,
+                                color = if (isCurrent) YtPrimaryRed else Color.White.copy(alpha = 0.08f),
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = song.title,
+                        color = if (isCurrent) YtPrimaryRed else YtTextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = song.artist,
+                        color = YtTextSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                SongQuickMenu(
+                    expanded = showMenu,
+                    onDismiss = { showMenu = false },
+                    song = song,
+                    context = homeThumbReqCtx
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun JumpBackInGrid(songs: List<Song>, currentSongId: String? = null, onPlay: (Song) -> Unit) {
+    val rows = remember(songs) { songs.chunked(2) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Jump back in",
+            fontSize = 16.sp,
+            color = YtTextPrimary,
+            fontWeight = FontWeight.Bold
+        )
+        rows.forEach { rowSongs ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                rowSongs.forEach { song ->
+                    val isCurrent = currentSongId != null && currentSongId == song.id
+                    val ctx = androidx.compose.ui.platform.LocalContext.current
+                    val thumbReq = remember(song.thumbnailUrl) {
+                        coil.request.ImageRequest.Builder(ctx)
+                            .data(song.thumbnailUrl)
+                            .size(160, 160)
+                            .allowRgb565(true)
+                            .build()
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(YtChipBackground)
+                            .border(
+                                width = if (isCurrent) 1.dp else 0.75.dp,
+                                color = if (isCurrent) YtPrimaryRed else Color.White.copy(alpha = 0.07f),
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            .clickable { onPlay(song) }
+                            .padding(end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AsyncImage(
+                            model = thumbReq,
+                            contentDescription = song.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp))
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = song.title,
+                            color = if (isCurrent) YtPrimaryRed else YtTextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            lineHeight = 15.sp
+                        )
+                    }
+                }
+                if (rowSongs.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MoodLiftCard(songs: List<Song>, onPlay: () -> Unit) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val gradient = androidx.compose.ui.graphics.Brush.horizontalGradient(
+        colors = listOf(Color(0xFF3A1412), Color(0xFF181414))
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 22.dp, bottom = 2.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(gradient)
+            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+            .clickable { onPlay() }
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "5-TRACK ENERGY BRIDGE",
+                fontSize = 10.sp,
+                color = YtPrimaryRed,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.6.sp
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "Lift Your Mood",
+                fontSize = 18.sp,
+                color = YtTextPrimary,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "Smooth climb from calm to upbeat",
+                fontSize = 11.sp,
+                color = YtTextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                songs.take(5).forEach { song ->
+                    val req = remember(song.thumbnailUrl) {
+                        coil.request.ImageRequest.Builder(ctx)
+                            .data(song.thumbnailUrl)
+                            .size(120, 120)
+                            .allowRgb565(true)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = req,
+                        contentDescription = song.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(6.dp))
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(YtPrimaryRed),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.PlayArrow,
+                contentDescription = "Play Mood Lift",
+                tint = Color.White,
+                modifier = Modifier.size(24.dp)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CompactSongGridRow(songs: List<Song>, currentSongId: String? = null, onPlay: (Song) -> Unit) {
+    val columns = remember(songs) { songs.chunked(2) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        items(columns) { colSongs ->
+            Column(
+                modifier = Modifier.width(112.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                colSongs.forEach { song ->
+                    val isCurrent = currentSongId != null && currentSongId == song.id
+                    var showMenu by remember(song.id) { mutableStateOf(false) }
+                    val req = remember(song.thumbnailUrl) {
+                        coil.request.ImageRequest.Builder(ctx)
+                            .data(song.thumbnailUrl)
+                            .size(336, 336)
+                            .allowRgb565(true)
+                            .build()
+                    }
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClick = { onPlay(song) },
+                                    onLongClick = { showMenu = true }
+                                )
+                        ) {
+                            AsyncImage(
+                                model = req,
+                                contentDescription = song.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(112.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .border(
+                                        width = if (isCurrent) 1.dp else 0.75.dp,
+                                        color = if (isCurrent) YtPrimaryRed else Color.White.copy(alpha = 0.08f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                            )
+                            Spacer(modifier = Modifier.height(5.dp))
+                            Text(
+                                text = song.title,
+                                color = if (isCurrent) YtPrimaryRed else YtTextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = song.artist,
+                                color = YtTextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        SongQuickMenu(
+                            expanded = showMenu,
+                            onDismiss = { showMenu = false },
+                            song = song,
+                            context = ctx
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SongQuickMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    song: Song,
+    context: android.content.Context
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        modifier = Modifier.background(YtChipBackground)
+    ) {
+        DropdownMenuItem(
+            text = { Text("Play next", color = YtTextPrimary) },
+            onClick = {
+                onDismiss()
+                MusicPlayerManager.playNextInQueue(song)
+                Toast.makeText(context, "Playing next", Toast.LENGTH_SHORT).show()
+            }
+        )
+        DropdownMenuItem(
+            text = { Text("Add to queue", color = YtTextPrimary) },
+            onClick = {
+                onDismiss()
+                val added = MusicPlayerManager.addToQueue(song)
+                Toast.makeText(context, if (added) "Added to queue" else "Already in queue", Toast.LENGTH_SHORT).show()
+            }
+        )
+        DropdownMenuItem(
+            text = { Text("Not interested", color = YtPrimaryRed) },
+            onClick = {
+                onDismiss()
+                com.ytmusic.clone.data.local.TasteProfileStore.recordNotInterested(song)
+                Toast.makeText(context, "Hidden from recommendations", Toast.LENGTH_SHORT).show()
+            }
+        )
     }
 }
