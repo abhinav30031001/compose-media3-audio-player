@@ -117,7 +117,7 @@ Run through this checklist on the compiled release APK:
 1. **Download Storage Sandboxing:** Downloads are stored in private internal app storage (`context.noBackupFilesDir`). Files are protected from other apps and third-party media scanners.
 2. **Offline Re-scanning:** If the database index file is ever lost or cleared, the app automatically scans and recovers valid audio tracks (`<id>.m4a|opus`) on startup.
 3. **Download Resume Across Restarts:** Unfinished `.part` files under 24 hours old with valid metadata are kept across app restarts and safely resumed via `If-Range` and `Content-Range`.
-4. **Lockscreen Privacy:** Media notifications are configured with `Notification.VISIBILITY_PRIVATE`.
+4. **Lockscreen Media Controls:** Media notifications intentionally use `Notification.VISIBILITY_PUBLIC` so song title, artist, and playback controls remain visible on the lockscreen.
 5. **In-App Privacy Controls:** Settings features a "Privacy & Data Controls" section for LRCLIB lyrics lookups, anonymous `visitorData` reset, history clearing, and full data wipe.
 6. **Network & SSL Strictness:** Cleartext HTTP and non-allowlisted redirects are strictly blocked.
 

@@ -1,14 +1,14 @@
-# 🎵 YouTube Music Android Client (v7.71)
+# 🎵 YouTube Music Android Client (v7.72)
 
 An ultra-lightweight (~2.2 MB), privacy-hardened Android music client built with **Kotlin**, **Jetpack Compose**, and **AndroidX Media3 (ExoPlayer)**. Featuring a 100% on-device multi-client extraction engine, a research-backed on-device recommendation engine, hardware-backed Keystore AEAD encryption, strict SSRF defenses, zero telemetry, zero backend accounts, and deep audio DSP control.
 
-- **Version**: `7.71` (`versionCode = 101`)
+- **Version**: `7.72` (`versionCode = 102`)
 - **Android SDK**: `minSdk = 26`, `targetSdk = 34`, `compileSdk = 34`
 - **Data Storage**: Strictly on-device (`SharedPreferences` + AES-256-GCM encrypted JSON in `filesDir`, zero Room DB, zero cloud sync)
 
 ---
 
-## 🧠 On-Device Recommendation & Personalization Engine (v7.71)
+## 🧠 On-Device Recommendation & Personalization Engine (v7.72)
 
 Everything runs locally with zero accounts, zero telemetry, and zero third-party music APIs:
 
@@ -135,7 +135,7 @@ The app is engineered around defensive threat modeling to ensure zero identity l
 - Release workflow is included at `github/workflows/release.yml` (move/rename it to `.github/workflows/release.yml` with the leading dot if pushing fresh to GitHub so Actions picks it up automatically).
 
 ### Building in Google Colab
-1. Upload `ytmusic-v771.zip` to your Colab session.
+1. Upload `ytmusic-v772.zip` to your Colab session.
 2. Run the provided builder script to compile with R8 minification and sign with your release key.
 
 ### Building Locally via Gradle
@@ -158,7 +158,7 @@ The output APK is generated at `app/build/outputs/apk/release/app-release.apk` (
 
 ## 📚 Research Foundations
 
-The v7.71 on-device recommendation architecture draws from six peer-reviewed papers, adapted for zero-backend privacy:
+The v7.72 on-device recommendation architecture draws from six peer-reviewed papers, adapted for zero-backend privacy:
 
 - Covington et al. (2016) — Deep Neural Networks for YouTube Recommendations: [PDF](https://research.google.com/pubs/archive/45530.pdf)
 - Brost et al. (2019) — The Music Streaming Sessions Dataset (session flow & skips): [PDF](https://arxiv.org/pdf/1901.09851)

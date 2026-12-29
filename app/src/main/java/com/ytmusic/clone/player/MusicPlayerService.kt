@@ -123,7 +123,7 @@ class MusicPlayerService : MediaLibraryService() {
                 }
             setMediaNotificationProvider(notificationProvider)
         } catch (e: Exception) {
-            android.util.Log.w("MusicPlayerService", "Custom notification provider setup failed: ${e.javaClass.simpleName}: ${e.message}")
+            android.util.Log.w("MusicPlayerService", "Custom notification provider setup failed: ${e.javaClass.simpleName}")
         }
 
         addSession(session)
@@ -598,6 +598,9 @@ class MusicPlayerService : MediaLibraryService() {
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            if (!packageValidator.isTrusted(controller)) {
+                return Futures.immediateFailedFuture(SecurityException("Untrusted controller"))
+            }
             com.ytmusic.clone.data.local.PlayerStateStore.init(this@MusicPlayerService)
             val saved = com.ytmusic.clone.data.local.PlayerStateStore.load()
             val queue = MusicPlayerManager.queue.value.ifEmpty { saved?.queue.orEmpty() }

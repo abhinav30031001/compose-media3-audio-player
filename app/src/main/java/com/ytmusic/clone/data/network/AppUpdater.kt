@@ -204,7 +204,7 @@ object AppUpdater {
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
-            CheckResult.Error(e.message ?: "Network error while checking for updates")
+            CheckResult.Error("Network error while checking for updates")
         } catch (e: Exception) {
             CheckResult.Error("Could not read update info: ${e.javaClass.simpleName}")
         }
@@ -327,6 +327,34 @@ object AppUpdater {
             return "APK package mismatch (${pkgInfo.packageName})"
         }
 
+        val installedPkg = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, 0)
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (installedPkg != null) {
+            val candidateCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pkgInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.versionCode.toLong()
+            }
+            val currentCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                installedPkg.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                installedPkg.versionCode.toLong()
+            }
+            if (candidateCode <= currentCode) {
+                return "Downloaded APK is not newer than the installed version"
+            }
+        }
+
         val certBytesList: List<ByteArray> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val signingInfo = pkgInfo.signingInfo
                 ?: return "APK has no signing information"
@@ -400,7 +428,7 @@ object AppUpdater {
             context.startActivity(installIntent)
             InstallResult.Launched
         } catch (e: Exception) {
-            InstallResult.Error(e.message ?: "Unable to launch package installer")
+            InstallResult.Error("Unable to launch package installer")
         }
     }
 }

@@ -12,8 +12,8 @@ android {
         applicationId = "com.ytmusic.clone"
         minSdk = 26
         targetSdk = 34
-        versionCode = 101
-        versionName = "7.71"
+        versionCode = 102
+        versionName = "7.72"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -96,7 +96,8 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += setOf(
                 "META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*",
-                "META-INF/INDEX.LIST", "META-INF/*.kotlin_module"
+                "META-INF/INDEX.LIST", "META-INF/*.kotlin_module",
+                "org/bouncycastle/pqc/**"
             )
         }
     }

@@ -190,8 +190,7 @@ object LibraryStore {
         val trimmed = url.trim()
         if (!trimmed.startsWith("https://", ignoreCase = true)) return ""
         if (trimmed.contains("\n") || trimmed.contains("\r") || trimmed.contains(" ") || trimmed.contains("<") || trimmed.contains(">") || trimmed.contains('"')) return ""
-        val host = trimmed.substringAfter("https://").substringBefore('/').substringBefore(':').lowercase()
-        if (host == "localhost" || host.startsWith("127.") || host.startsWith("10.") || host.startsWith("192.168.") || host.endsWith(".local") || host.contains("..")) {
+        if (!com.ytmusic.clone.data.network.UrlPolicy.isAllowed(trimmed, com.ytmusic.clone.data.network.PolicyScope.IMAGE)) {
             return ""
         }
         return trimmed

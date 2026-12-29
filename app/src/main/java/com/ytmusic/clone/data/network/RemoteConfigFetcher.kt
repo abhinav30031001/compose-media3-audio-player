@@ -132,7 +132,15 @@ object RemoteConfigFetcher {
      * Checks for updated client version strings and applies them if valid,
      * cryptographically signed under any of the embedded public keys, and newer than last applied.
      */
+    const val REMOTE_CONFIG_ENABLED = false
+
     suspend fun fetchAndApply(): ConfigResult = withContext(Dispatchers.IO) {
+        if (!REMOTE_CONFIG_ENABLED) {
+            return@withContext ConfigResult(
+                success = false,
+                message = "Remote config is disabled in this build"
+            )
+        }
         try {
             val req = Request.Builder()
                 .url(DEFAULT_CONFIG_URL)
