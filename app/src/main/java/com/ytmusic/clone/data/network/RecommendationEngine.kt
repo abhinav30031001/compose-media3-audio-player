@@ -1,9 +1,19 @@
 package com.ytmusic.clone.data.network
 
+import com.ytmusic.clone.data.local.Feat
 import com.ytmusic.clone.data.local.LibraryStore
+import com.ytmusic.clone.data.local.RecLog
 import com.ytmusic.clone.data.local.ScriptLanguage
 import com.ytmusic.clone.data.local.SongFeatures
 import com.ytmusic.clone.data.local.TasteProfileStore
+import com.ytmusic.clone.data.local.Terms
+import com.ytmusic.clone.data.local.engageHead
+import com.ytmusic.clone.data.local.featureSimilarity
+import com.ytmusic.clone.data.local.finalScore
+import com.ytmusic.clone.data.local.graphRank
+import com.ytmusic.clone.data.local.normAlbum
+import com.ytmusic.clone.data.local.normalizeRelevance
+import com.ytmusic.clone.data.local.shortTermSkipPenalty
 import com.ytmusic.clone.data.model.Song
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -37,21 +47,11 @@ enum class RecMode(
     COMFORT(engageWeight = 0.25, exploreWeight = 0.05, mmrLambda = 0.85, wildcardPer10 = 0, softenBurnout = true)
 }
 
-object RankingConfig {
-    const val W_GRAPH = 0.25
-    const val W_SESSION = 0.25
-    const val W_AFFINITY = 0.20
-    const val W_BANDIT = 0.15
-    const val W_AUTHENTICITY = 0.10
-    const val W_LANGUAGE = 0.05
-    const val MMR_LAMBDA = 0.72
-}
-
 /**
  * Multi-stage on-device music recommendation & Home feed engine:
  * 1. Candidate generation: multi-seed /next radio (with continuation), browse charts, artist & language queries.
- * 2. Normalized multi-task + UCB1 bandit scoring.
- * 3. Feature-based MMR diversity (artist, script/language, duration bucket) + variant-aware dedup.
+ * 2. Two-head scoring with a decayed per-track Beta bandit and a separate novelty bonus.
+ * 3. MMR diversity (artist, album, source, language, energy, duration) + variant-aware dedup.
  * 4. Personalized Home shelves + taste-aware mood chips + synchronized cache/rotation.
  */
 object RecommendationEngine {
@@ -84,7 +84,7 @@ object RecommendationEngine {
     )
 
     private val VARIANT_TAG_REGEX = Regex(
-        """\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|lyrics?|audio|hd|4k|hq|mv|visuali[sz]er|live|remix|slowed(?:\s*\+\s*reverb)?|acoustic|unplugged)[\)\]]""",
+        """\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|lyrics?|audio|hd|4k|hq|mv|visuali[sz]er)[\)\]]""",
         RegexOption.IGNORE_CASE
     )
 
@@ -120,7 +120,10 @@ object RecommendationEngine {
     fun normalizeTitle(title: String): String {
         return title
             .replace(VARIANT_TAG_REGEX, "")
-            .replace(Regex("""\s*(?:ft\.?|feat\.?)\s+.*$""", RegexOption.IGNORE_CASE), "")
+            // Drop only the featured-artist credit, keeping any later "(Remix)"/"(Live)" marker.
+            // \b stops "Left Behind" from being cut at the "ft" inside "Left".
+            .replace(Regex("""[\(\[]\s*(?:ft|feat)\b\.?[^\)\]]*[\)\]]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\b(?:ft|feat)\b\.?\s+(?:(?!\s[-–—]\s*(?:live|remix|acoustic|unplugged|slowed|instrumental|reprise|lo-?fi)\b)[^\(\[])*""", RegexOption.IGNORE_CASE), "")
             .lowercase()
             .replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
             .replace(Regex("""\s+"""), " ")
@@ -162,16 +165,8 @@ object RecommendationEngine {
         return (durationScore * 0.75 + officialBonus).coerceIn(0.0, 1.0)
     }
 
-    private fun featureSimilarity(a: SongFeatures, b: SongFeatures): Double {
-        var sim = 0.0
-        if (a.normalizedArtist.isNotEmpty() && a.normalizedArtist == b.normalizedArtist) sim += 0.65
-        if (a.language == b.language) sim += 0.20
-        if (a.durationBucket == b.durationBucket) sim += 0.15
-        return sim
-    }
-
     /**
-     * Ranks candidates with normalized [0..1] multi-task scoring + UCB1 bandit,
+     * Ranks candidates with normalized [0..1] multi-task scoring + a decayed bandit,
      * deduplicates variants (preferring official/Topic versions), and applies feature-based MMR diversity.
      */
     fun rankAndDiversify(
@@ -182,7 +177,10 @@ object RecommendationEngine {
         nowMs: Long = System.currentTimeMillis(),
         useGraphRank: Boolean = true,
         applyImpressionPenalty: Boolean = false,
-        mode: RecMode = RecMode.QUICK_PICKS
+        mode: RecMode = RecMode.QUICK_PICKS,
+        graphBySong: Map<String, Double>? = null,
+        sourceBySong: Map<String, String>? = null,
+        scoreSink: MutableMap<String, Double>? = null
     ): List<Song> {
         val seenIds = HashSet<String>()
         val bestByDedupKey = LinkedHashMap<String, Pair<Song, Double>>()
@@ -203,11 +201,13 @@ object RecommendationEngine {
             if ("korean" in intentTokens || "kpop" in intentTokens) add(ScriptLanguage.HANGUL)
             if ("japanese" in intentTokens || "jpop" in intentTokens || "anime" in intentTokens) add(ScriptLanguage.KANA)
             if ("arabic" in intentTokens) add(ScriptLanguage.ARABIC)
+            if ("punjabi" in intentTokens) add(ScriptLanguage.GURMUKHI)
         }
-        val moodKeywords = setOf("sad", "chill", "lofi", "lo-fi", "workout", "gym", "party", "focus", "study", "sleep", "romantic", "love", "happy", "punjabi", "bhajan", "acoustic", "unplugged", "devotional", "rock", "pop", "rap", "hip", "jazz")
+        val moodKeywords = setOf("sad", "chill", "lofi", "lo-fi", "workout", "gym", "party", "focus", "study", "sleep", "romantic", "love", "happy", "punjabi", "bhajan", "acoustic", "unplugged", "devotional", "rock", "pop", "rap", "hip", "jazz", "dance", "bhangra", "edm")
         val activeMoodHints = intentTokens.intersect(moodKeywords)
         val prevEnergy = TasteProfileStore.getLastCompletedEnergy()
         val explicitlyCalmSearch = activeMoodHints.any { it in setOf("sad", "chill", "lofi", "lo-fi", "sleep", "acoustic", "bhajan") }
+        val explicitlyHighEnergySearch = activeMoodHints.any { it in setOf("party", "workout", "gym", "happy", "rock", "rap", "dance", "bhangra", "edm") }
 
         for ((idx, song) in candidates.withIndex()) {
             if (song.id.isBlank() || !seenIds.add(song.id)) continue
@@ -219,11 +219,10 @@ object RecommendationEngine {
             val feat = TasteProfileStore.extractFeatures(song)
             featuresById[song.id] = feat
 
-            val graphNorm = if (useGraphRank) {
-                ((candidates.size - idx).toDouble() / candidates.size.coerceAtLeast(1)).coerceIn(0.0, 1.0)
-            } else 0.5
+            val graphNorm = graphBySong?.get(song.id)
+                ?: if (useGraphRank) graphRank(idx, candidates.size) else 0.5
             val artistKey = feat.primaryArtist
-            val sessionNorm = if (artistKey.isNotBlank()) ((TasteProfileStore.getSessionArtistBoost(artistKey) + 6.0) / 11.0).coerceIn(0.0, 1.0) else 0.5
+            val sessionBoost = if (artistKey.isNotBlank()) TasteProfileStore.getSessionArtistBoost(artistKey) else 0.0
             val titleLower = song.title.lowercase()
             val literalIntent = intentRegexes.any { rx -> rx.containsMatchIn(song.artist) || rx.containsMatchIn(song.title) }
             val moodIntent = activeMoodHints.isNotEmpty() && activeMoodHints.any { kw -> titleLower.contains(kw) }
@@ -234,24 +233,19 @@ object RecommendationEngine {
                 moodIntent || langIntent -> 0.04
                 else -> 0.0
             }
-            val rawAffinity = if (artistKey.isNotBlank()) TasteProfileStore.getArtistAffinity(artistKey, nowMs) else 0.0
-            val rawAffinityNorm = (kotlin.math.tanh((rawAffinity - 10.0) / 25.0) * 0.5 + 0.5).coerceIn(0.0, 1.0)
+            val affinity = if (artistKey.isNotBlank()) TasteProfileStore.getArtistAffinityNorm(artistKey, nowMs, browseId = song.artistBrowseId) else 0.5
             val interactions = if (artistKey.isNotBlank()) TasteProfileStore.getArtistInteractionCount(artistKey) else 0
-            val confidence = (interactions / 3.0).coerceIn(0.0, 1.0)
-            val isColdStartPick = artistKey.isNotBlank() && TasteProfileStore.isColdStartArtist(artistKey)
-            val affinityNorm = if (isColdStartPick && rawAffinity >= 0.0) {
-                maxOf(0.5 + (rawAffinity / 25.0).coerceAtMost(0.45), 0.5 + (rawAffinityNorm - 0.5) * confidence).coerceIn(0.0, 1.0)
-            } else {
-                0.5 + (rawAffinityNorm - 0.5) * confidence
-            }
-            val banditNorm = if (artistKey.isNotBlank()) (TasteProfileStore.getArmBanditScore(artistKey) / 1.5).coerceIn(0.0, 1.0) else 0.5
-            val rawLang = TasteProfileStore.getLanguageAffinity(feat.language, nowMs)
+            val q = TasteProfileStore.getTrackQuality(song.id, nowMs)
+            val novelty = TasteProfileStore.getNovelty(song.id, auth, nowMs)
+            val rawLang = TasteProfileStore.getTrackLanguageAffinity(song, feat.language, nowMs)
             val langNorm = (kotlin.math.tanh((rawLang - 4.0) / 10.0) * 0.5 + 0.5).coerceIn(0.0, 1.0)
             val trackModNorm = (TasteProfileStore.getTrackModifier(song.id, nowMs) / 10.0).coerceIn(-1.0, 0.3)
             val sameAsSeedPenalty = if (normSeed.isNotEmpty() && feat.normalizedArtist == normSeed) -0.15 else 0.0
             val rawTransition = if (seedArtist != null && artistKey.isNotBlank()) TasteProfileStore.getTransitionBoost(seedArtist, artistKey) else 0.0
             val transitionBoost = if (TasteProfileStore.isPrevTrackCompleted()) rawTransition * 1.25 else rawTransition * 0.5
-            val cooldownPenalty = if (TasteProfileStore.isArtistInSessionCooldown(feat.normalizedArtist, nowMs)) -0.25 else 0.0
+            val cooldownPenalty = shortTermSkipPenalty(
+                sessionBoost, TasteProfileStore.isArtistInSessionCooldown(feat.normalizedArtist, nowMs)
+            )
             val freshnessBoost = if (auth >= 0.65) TasteProfileStore.getFreshnessBoost(song.id, nowMs) else 0.0
             val ignorePenalty = if (applyImpressionPenalty) TasteProfileStore.getIgnorePenalty(song.id, nowMs) else 0.0
             val fatigueMult = TasteProfileStore.getFatigueMultiplier(
@@ -266,54 +260,27 @@ object RecommendationEngine {
                 completes == 1 -> 0.60
                 else -> 0.40
             }
-            val finishNorm = TasteProfileStore.getTrackFinishRate(song.id)
-            val skipRisk = if (artistKey.isNotBlank()) TasteProfileStore.getArtistSkipRisk(artistKey) else 0.0
 
-            val engageHead = (
-                0.30 * graphNorm +
-                0.25 * sessionNorm +
-                0.20 * affinityNorm +
-                0.15 * banditNorm +
-                0.10 * auth
-            ).coerceIn(0.0, 1.0)
-
-            val satisfyHead = (
-                0.25 * likeReplayNorm +
-                0.25 * finishNorm +
-                0.25 * affinityNorm +
-                0.15 * langNorm +
-                0.10 * auth -
-                0.35 * skipRisk
-            ).coerceIn(0.0, 1.0)
-
-            val blendedHeads = mode.engageWeight * engageHead + (1.0 - mode.engageWeight) * satisfyHead
-            val exploreBonus = mode.exploreWeight * banditNorm * 0.25
+            val terms = Terms(graphNorm, sessionBoost, affinity, q, auth, likeReplayNorm, langNorm)
+            val exploreBonus = mode.exploreWeight * 0.25 * novelty
             val contextBonus = if (artistKey.isNotBlank()) TasteProfileStore.getContextBonus(artistKey, nowMs) else 0.0
             val candEnergy = TasteProfileStore.estimateEnergyHint(song)
+            val isNight = TasteProfileStore.getCurrentTimeBucket() == "NIGHT"
+            val loudToCalm = !explicitlyCalmSearch && prevEnergy >= 0.72 && candEnergy <= 0.30
+            val calmToLoudNight = isNight && !explicitlyHighEnergySearch && prevEnergy <= 0.30 && candEnergy >= 0.72
             val whiplashPenalty = if (
                 mode != RecMode.COMFORT &&
-                !explicitlyCalmSearch &&
-                prevEnergy >= 0.72 &&
-                candEnergy <= 0.30
+                (loudToCalm || calmToLoudNight)
             ) -0.12 else 0.0
 
-            val baseScore = (
-                blendedHeads +
-                exploreBonus +
-                contextBonus +
-                intentBoost +
-                trackModNorm +
-                transitionBoost +
-                sameAsSeedPenalty +
-                cooldownPenalty +
-                freshnessBoost +
-                ignorePenalty +
-                whiplashPenalty
-            )
-            val score = if (baseScore >= 0.0) baseScore * fatigueMult else baseScore
+            val modifiers = exploreBonus + contextBonus + intentBoost + trackModNorm + transitionBoost +
+                sameAsSeedPenalty + cooldownPenalty + freshnessBoost + ignorePenalty + whiplashPenalty
+            val score = finalScore(terms, mode.engageWeight, modifiers, fatigueMult)
 
-            if (mode.wildcardPer10 > 0 && interactions <= 1 && auth >= 0.65 && (topLangs.isEmpty() || feat.language in topLangs)) {
-                val wScore = engageHead * 0.5 + banditNorm * 0.5
+            if (mode.wildcardPer10 > 0 && interactions <= 1 && auth >= 0.65 && (topLangs.isEmpty() || feat.language in topLangs ||
+                    TasteProfileStore.detectScriptLanguage("${song.title} ${song.artist}") in topLangs)
+            ) {
+                val wScore = engageHead(terms) * 0.5 + novelty * 0.5
                 val prevW = wildcardCandidates[song.id]
                 if (prevW == null || wScore > prevW.second) {
                     wildcardCandidates[song.id] = song to wScore
@@ -330,7 +297,24 @@ object RecommendationEngine {
             }
         }
 
-        val pool = bestByDedupKey.values.toMutableList()
+        // Best first, so ties and the backfill below follow score rather than input order
+        val pool = bestByDedupKey.values.sortedByDescending { it.second }.toMutableList()
+        pool.forEach { (s, score) -> scoreSink?.put(s.id, score) }
+        val winnerIds = pool.map { it.first.id }.toHashSet()
+        wildcardCandidates.keys.retainAll(winnerIds)
+        val lo = pool.minOfOrNull { it.second } ?: 0.0
+        val hi = pool.maxOfOrNull { it.second } ?: 0.0
+        val mmrFeats = pool.associate { (s, _) ->
+            val f = featuresById.getValue(s.id)
+            s.id to Feat(
+                artist = f.normalizedArtist,
+                album = normAlbum(s.album),
+                source = sourceBySong?.get(s.id),
+                lang = f.language.name,
+                energy = TasteProfileStore.estimateEnergyHint(s),
+                duration = f.durationBucket.name
+            )
+        }
         val selected = mutableListOf<Song>()
         val artistCounts = HashMap<String, Int>()
 
@@ -339,22 +323,21 @@ object RecommendationEngine {
         } else 0
         val mainLimit = (limit - wildcardQuota).coerceAtLeast(1)
 
-        // True feature-based Maximal Marginal Relevance (MMR) using per-mode mmrLambda
+        // Feature-based Maximal Marginal Relevance (MMR) on min-max normalized relevance
         while (selected.size < mainLimit && pool.isNotEmpty()) {
             var bestIdx = -1
             var bestMmr = Double.NEGATIVE_INFINITY
 
             for (i in pool.indices) {
-                val (cand, rel) = pool[i]
-                val candFeat = featuresById[cand.id] ?: TasteProfileStore.extractFeatures(cand)
-                val aKey = candFeat.normalizedArtist.ifBlank { cand.id }
+                val (cand, score) = pool[i]
+                val candFeat = mmrFeats.getValue(cand.id)
+                val aKey = candFeat.artist.ifBlank { cand.id }
                 if ((artistCounts[aKey] ?: 0) >= maxPerArtist) continue
 
                 val maxSim = if (selected.isEmpty()) 0.0 else selected.maxOf { chosen ->
-                    val chosenFeat = featuresById[chosen.id] ?: TasteProfileStore.extractFeatures(chosen)
-                    featureSimilarity(candFeat, chosenFeat)
+                    featureSimilarity(candFeat, mmrFeats.getValue(chosen.id))
                 }
-                val mmr = mode.mmrLambda * rel - (1.0 - mode.mmrLambda) * maxSim
+                val mmr = mode.mmrLambda * normalizeRelevance(score, lo, hi) - (1.0 - mode.mmrLambda) * maxSim
                 if (mmr > bestMmr) {
                     bestMmr = mmr
                     bestIdx = i
@@ -363,7 +346,7 @@ object RecommendationEngine {
 
             if (bestIdx < 0) break
             val chosen = pool.removeAt(bestIdx).first
-            val aKey = (featuresById[chosen.id]?.normalizedArtist ?: TasteProfileStore.normalizeArtistKey(chosen.artist, chosen.title)).ifBlank { chosen.id }
+            val aKey = mmrFeats.getValue(chosen.id).artist.ifBlank { chosen.id }
             selected.add(chosen)
             artistCounts[aKey] = (artistCounts[aKey] ?: 0) + 1
         }
@@ -402,6 +385,7 @@ object RecommendationEngine {
         }
 
         if (pickedWildcards.isEmpty()) return selected
+        if (selected.isEmpty()) return pickedWildcards.take(limit)
         val result = selected.toMutableList()
         val step = (result.size / (pickedWildcards.size + 1)).coerceAtLeast(2)
         for ((idx, wc) in pickedWildcards.withIndex()) {
@@ -447,12 +431,15 @@ object RecommendationEngine {
             YouTubeExtractor.fetchSimilarSongs(seedSong.id, seedSong.artist, maxPages = 2)
         }
         val playlistSongs = LibraryStore.playlists.value.flatMap { it.songs }
-        val extraSeed = TasteProfileStore.getSessionAnchorSeed()?.takeIf { it.id != seedSong.id }
-            ?: TasteProfileStore.getTopSeedSongs(
+        val seedEnergy = TasteProfileStore.estimateEnergyHint(seedSong)
+        val extraSeed = (listOfNotNull(TasteProfileStore.getSessionAnchorSeed()) +
+            TasteProfileStore.getTopSeedSongs(
                 liked = (LibraryStore.liked.value + playlistSongs).distinctBy { it.id },
                 history = LibraryStore.history.value,
                 limit = 3
-            ).firstOrNull { it.id != seedSong.id }
+            )).firstOrNull {
+            it.id != seedSong.id && kotlin.math.abs(TasteProfileStore.estimateEnergyHint(it) - seedEnergy) <= 0.35
+        }
 
         val secondary = if (extraSeed != null && primary.size < 20) {
             runCatching {
@@ -485,6 +472,7 @@ object RecommendationEngine {
         ScriptLanguage.TAMIL -> "tamil top hits official audio"
         ScriptLanguage.TELUGU -> "telugu top hits official audio"
         ScriptLanguage.BENGALI -> "bengali top songs official audio"
+        ScriptLanguage.GURMUKHI -> "punjabi top songs official audio"
         ScriptLanguage.CJK -> "mandopop cantopop hits official audio"
         ScriptLanguage.CYRILLIC -> "russian pop hits official audio"
         else -> "top hits 2026 official audio"
@@ -498,6 +486,7 @@ object RecommendationEngine {
         ScriptLanguage.TAMIL -> "Tamil"
         ScriptLanguage.TELUGU -> "Telugu"
         ScriptLanguage.BENGALI -> "Bengali"
+        ScriptLanguage.GURMUKHI -> "Punjabi"
         ScriptLanguage.CJK -> "Mandopop"
         ScriptLanguage.CYRILLIC -> "Eastern Pop"
         else -> "Global"
@@ -562,8 +551,8 @@ object RecommendationEngine {
                         }.getOrDefault(emptyList())
                     } else emptyList()
                     val combined = (moodPool + personalPool).filter { !recentBlock.contains(it.id) }
-                    val ranked = rankAndDiversify(combined, maxPerArtist = 1, limit = 20, nowMs = now)
-                    if (ranked.isNotEmpty()) ranked else rankAndDiversify(moodPool, maxPerArtist = 1, limit = 20, nowMs = now)
+                    val ranked = rankAndDiversify(combined, maxPerArtist = 1, limit = 20, nowMs = now, mode = mode)
+                    if (ranked.isNotEmpty()) ranked else rankAndDiversify(moodPool, maxPerArtist = 1, limit = 20, nowMs = now, mode = mode)
                 } else if (anchorSeed != null) {
                     val discoveryQuery = dynamicDiscovery[rotation % dynamicDiscovery.size]
                     val radioDeferred = async {
@@ -611,13 +600,15 @@ object RecommendationEngine {
                         seedArtist = anchorSeed.artist,
                         maxPerArtist = 1,
                         limit = 10,
-                        nowMs = now
+                        nowMs = now,
+                        mode = mode
                     )
                     val discoveryTracks = rankAndDiversify(
                         candidates = discoveryDeferred.await().filter { !recentBlock.contains(it.id) },
                         maxPerArtist = 1,
                         limit = 10,
-                        nowMs = now
+                        nowMs = now,
+                        mode = mode
                     )
                     val recentHistIds = history.take(6).map { it.id }.toSet()
                     val libraryGems = liked
@@ -632,7 +623,27 @@ object RecommendationEngine {
                         discoveryTracks.getOrNull(i)?.let { blended.add(it) }
                         if (i % 2 == 0) libraryGems.getOrNull(i / 2)?.let { blended.add(it) }
                     }
-                    val finalQp = rankAndDiversify(blended, maxPerArtist = 1, limit = 20, nowMs = now, useGraphRank = false, applyImpressionPenalty = true, mode = mode)
+                    val graphBySong = HashMap<String, Double>()
+                    val sourceBySong = HashMap<String, String>()
+                    fun addSource(name: String, songs: List<Song>, rank: (Int) -> Double) {
+                        songs.forEachIndexed { i, s ->
+                            val g = rank(i)
+                            val best = graphBySong[s.id]
+                            if (best == null || g > best) {
+                                graphBySong[s.id] = g
+                                sourceBySong[s.id] = name
+                            }
+                        }
+                    }
+                    addSource("radio", radioTracks) { graphRank(it, radioTracks.size) }
+                    addSource("discovery", discoveryTracks) { graphRank(it, discoveryTracks.size) }
+                    addSource("library", libraryGems) { 0.5 }
+                    val scores = HashMap<String, Double>()
+                    val finalQp = rankAndDiversify(
+                        blended, maxPerArtist = 1, limit = 20, nowMs = now, useGraphRank = false,
+                        applyImpressionPenalty = true, mode = mode, graphBySong = graphBySong,
+                        sourceBySong = sourceBySong, scoreSink = scores
+                    )
                     if (finalQp.size >= 6) {
                         synchronized(stateLock) {
                             finalQp.forEach {
@@ -645,9 +656,17 @@ object RecommendationEngine {
                                 it.remove()
                             }
                         }
+                        TasteProfileStore.logRecommendations(
+                            finalQp.mapIndexed { slot, s ->
+                                RecLog(
+                                    list = "qp-$now", t = now, mode = mode.name, slot = slot,
+                                    src = sourceBySong[s.id], song = s.id, score = scores[s.id]?.toFloat()
+                                )
+                            }
+                        )
                         finalQp
                     } else {
-                        rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 20, nowMs = now, applyImpressionPenalty = true)
+                        rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 20, nowMs = now, applyImpressionPenalty = true, mode = mode)
                     }
                 } else {
                     val discoveryQuery = dynamicDiscovery[rotation % dynamicDiscovery.size]
@@ -655,9 +674,10 @@ object RecommendationEngine {
                         apiSemaphore.withPermit { YouTubeExtractor.searchSongs(discoveryQuery) }.filter { !recentBlock.contains(it.id) },
                         maxPerArtist = 1,
                         limit = 20,
-                        nowMs = now
+                        nowMs = now,
+                        mode = mode
                     )
-                    if (fresh.isNotEmpty()) fresh else rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 20, nowMs = now, applyImpressionPenalty = true)
+                    if (fresh.isNotEmpty()) fresh else rankAndDiversify(YouTubeExtractor.searchSongs(discoveryQuery), maxPerArtist = 1, limit = 20, nowMs = now, applyImpressionPenalty = true, mode = mode)
                 }
             }
 

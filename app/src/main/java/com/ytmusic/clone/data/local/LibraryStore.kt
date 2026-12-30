@@ -209,7 +209,9 @@ object LibraryStore {
         localFilePath = null,
         format = sanitizeText(song.format, 64).ifEmpty { "Opus (160kbps)" },
         album = sanitizeText(song.album, 256),
-        loudnessDb = song.loudnessDb?.takeIf { it in -60.0f..15.0f }
+        loudnessDb = song.loudnessDb?.takeIf { it in -60.0f..15.0f },
+        artistBrowseId = song.artistBrowseId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 64 },
+        albumBrowseId = song.albumBrowseId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 64 }
     )
 
     // ---------- Liked songs ----------

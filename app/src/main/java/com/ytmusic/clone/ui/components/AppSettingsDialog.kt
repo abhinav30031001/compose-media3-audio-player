@@ -45,6 +45,7 @@ fun AppSettingsDialog(
 ) {
     val context = LocalContext.current
     var showTasteBackupDialog by remember { mutableStateOf(false) }
+    var learningPaused by remember { mutableStateOf(com.ytmusic.clone.data.local.TasteProfileStore.isLearningPaused()) }
     val exportTasteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -229,6 +230,57 @@ fun AppSettingsDialog(
                     subtitle = "Export or restore taste history & rec metrics via JSON",
                     onClick = { showTasteBackupDialog = true }
                 )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            val next = !learningPaused
+                            learningPaused = next
+                            com.ytmusic.clone.data.local.TasteProfileStore.setLearningPaused(next)
+                            Toast.makeText(
+                                context,
+                                if (next) "Taste learning paused" else "Taste learning resumed",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        .padding(horizontal = 4.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (learningPaused) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = if (learningPaused) Color(0xFFFFB74D) else YtTextSecondary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Pause Taste Learning",
+                            color = YtTextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (learningPaused) "Paused — plays won't update recommendations" else "Listen privately without changing your recommendations",
+                            color = YtTextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = learningPaused,
+                        onCheckedChange = { next ->
+                            learningPaused = next
+                            com.ytmusic.clone.data.local.TasteProfileStore.setLearningPaused(next)
+                            Toast.makeText(
+                                context,
+                                if (next) "Taste learning paused" else "Taste learning resumed",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(16.dp))
 

@@ -6,6 +6,7 @@ import com.ytmusic.clone.data.model.Song
 import com.ytmusic.clone.data.network.RecommendationEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -103,7 +104,7 @@ class RecommendationEngineTest {
     @Test
     fun `rankAndDiversify deduplicates variants preferring official and enforces MMR diversity`() {
         val candidates = listOf(
-            song("a_live", "Hit Song (Live)", "Taylor Swift", 220),
+            song("a_plain", "Hit Song", "Taylor Swift", 220),
             song("a_off", "Hit Song (Official Audio)", "Taylor Swift - Topic", 210),
             song("a2", "Second Song", "Taylor Swift", 200),
             song("a3", "Third Song", "Taylor Swift", 195),
@@ -114,7 +115,7 @@ class RecommendationEngineTest {
         val ranked = RecommendationEngine.rankAndDiversify(candidates, maxPerArtist = 2, limit = 10)
         assertTrue(ranked.none { it.id == "spam" })
         assertTrue(ranked.any { it.id == "a_off" })
-        assertTrue(ranked.none { it.id == "a_live" })
+        assertTrue(ranked.none { it.id == "a_plain" })
         assertEquals(2, ranked.count { TasteProfileStore.primaryArtist(it.artist) == "Taylor Swift" })
     }
 
@@ -169,8 +170,11 @@ class RecommendationEngineTest {
     @Test
     fun `chosen cold-start artists boost affinity and match collaborations`() {
         val t0 = 1_700_000_000_000L
-        TasteProfileStore.setColdStartPriors(emptyList(), listOf("Diljit Dosanjh", "Arijit Singh"))
+        TasteProfileStore.setColdStartPriors(emptyList(), listOf("Diljit Dosanjh", "Arijit Singh"), nowMs = t0)
         assertTrue(TasteProfileStore.getArtistAffinity("Diljit Dosanjh", t0) > 5.0)
+        // Unplayed pick: 0.5 + 0.5 * tanh(6 / 25)
+        assertEquals(0.6177, TasteProfileStore.getArtistAffinityNorm("Diljit Dosanjh", t0), 1e-3)
+        assertEquals(0.5, TasteProfileStore.getArtistAffinityNorm("Random Unknown Singer", t0), 1e-9)
         assertTrue(TasteProfileStore.isColdStartArtist("Diljit Dosanjh & Sia"))
         assertFalse(TasteProfileStore.isColdStartArtist("Random Unknown Singer"))
         assertFalse(TasteProfileStore.matchesSongArtist(song("f1", "Back to the Future", "Huey Lewis"), "Future"))
@@ -178,10 +182,27 @@ class RecommendationEngineTest {
 
         val picked = song("c1", "Lover", "Diljit Dosanjh", 200)
         val other = song("o1", "Other Song", "Random Unknown Singer", 200)
-        // Use a realistic 10-track candidate window so adjacent graphNorm delta (0.025) doesn't mask cold-start affinity (+0.030)
+        // Use a realistic 10-track candidate window so the adjacent graph delta (~0.017) doesn't mask cold-start affinity (~0.026)
         val fillers = (1..8).map { i -> song("f_$i", "Filler $i", "Filler Artist $i", 200) }
         val ranked = RecommendationEngine.rankAndDiversify(listOf(other, picked) + fillers, maxPerArtist = 2, limit = 10, nowMs = t0)
         assertTrue("Expected cold-start artist c1 to rank ahead of adjacent unknown o1",
             ranked.indexOfFirst { it.id == "c1" } < ranked.indexOfFirst { it.id == "o1" })
+    }
+
+    @Test
+    fun `normalizeTitle preserves dash-separated variant after feat`() {
+        val studio = RecommendationEngine.normalizeTitle("Song Name feat. Guest")
+        val live = RecommendationEngine.normalizeTitle("Song Name feat. Guest - Live")
+        assertNotEquals(studio, live)
+    }
+
+    @Test
+    fun `normalizeTitle preserves slowed instrumental reprise and lofi after feat`() {
+        val studio = RecommendationEngine.normalizeTitle("Night Drive feat. Guest")
+        assertNotEquals(studio, RecommendationEngine.normalizeTitle("Night Drive feat. Guest - Slowed"))
+        assertNotEquals(studio, RecommendationEngine.normalizeTitle("Night Drive feat. Guest - Instrumental"))
+        assertNotEquals(studio, RecommendationEngine.normalizeTitle("Night Drive feat. Guest - Reprise"))
+        assertNotEquals(studio, RecommendationEngine.normalizeTitle("Night Drive feat. Guest - Lo-Fi"))
+        assertNotEquals(studio, RecommendationEngine.normalizeTitle("Night Drive (Slowed + Reverb)"))
     }
 }

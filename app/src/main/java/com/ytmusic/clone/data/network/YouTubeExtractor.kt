@@ -309,7 +309,9 @@ object YouTubeExtractor {
                         ?: "https://i.ytimg.com/vi/$id/sddefault.jpg"
                     val thumb = ThumbnailUtils.upgrade(rawThumb)
 
-                    songs.add(Song(id = id, title = title, artist = artist, durationSeconds = duration, thumbnailUrl = thumb))
+                    val artistBrowseId = extractBrowseIdFromRuns(r.get("longBylineText") ?: r.get("shortBylineText"), "MUSIC_PAGE_TYPE_ARTIST", "UC")
+                    val albumBrowseId = extractBrowseIdFromRuns(r.get("longBylineText") ?: r.get("shortBylineText"), "MUSIC_PAGE_TYPE_ALBUM", "MPREb_")
+                    songs.add(Song(id = id, title = title, artist = artist, durationSeconds = duration, thumbnailUrl = thumb, artistBrowseId = artistBrowseId, albumBrowseId = albumBrowseId))
                 }
 
                 continuation = extractNextRadioContinuation(nextJson)
@@ -362,7 +364,8 @@ object YouTubeExtractor {
                     ?.lastOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
                     ?.get("url")?.takeIf { it.isJsonPrimitive }?.asString
                     ?: "https://i.ytimg.com/vi/$id/sddefault.jpg"
-                songs.add(Song(id = id, title = title, artist = artist, durationSeconds = 0L, thumbnailUrl = ThumbnailUtils.upgrade(rawThumb)))
+                val (artistBrowseId, albumBrowseId) = extractFlexBrowseIds(r)
+                songs.add(Song(id = id, title = title, artist = artist, durationSeconds = 0L, thumbnailUrl = ThumbnailUtils.upgrade(rawThumb), artistBrowseId = artistBrowseId, albumBrowseId = albumBrowseId))
             }
             songs
         } catch (e: Exception) {
@@ -501,12 +504,47 @@ object YouTubeExtractor {
                 else -> 40
             }
 
-            val song = Song(id = id, title = title, artist = artist, durationSeconds = duration, thumbnailUrl = thumb)
+            val (artistBrowseId, albumBrowseId) = extractFlexBrowseIds(r)
+            val song = Song(id = id, title = title, artist = artist, durationSeconds = duration, thumbnailUrl = thumb, artistBrowseId = artistBrowseId, albumBrowseId = albumBrowseId)
             candidates.add(song to score)
         }
         // Keep YouTube Music's own relevance order (same as the official app); only push
         // user-uploaded copies below official audio/video. sortedBy is stable.
         return candidates.sortedBy { if (it.second <= 10) 1 else 0 }.map { it.first }
+    }
+
+    private fun extractBrowseIdFromRuns(textEl: JsonElement?, wantedPageType: String, prefixFallback: String): String? {
+        val runs = textEl?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("runs")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        for (el in runs) {
+            val be = el.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("navigationEndpoint")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("browseEndpoint")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val bid = be.get("browseId")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+                ?.takeIf { it.isNotEmpty() && it.length <= 64 } ?: continue
+            val pageType = be.get("browseEndpointContextSupportedConfigs")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("browseEndpointContextMusicConfig")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("pageType")?.takeIf { it.isJsonPrimitive }?.asString
+            if (pageType == wantedPageType || (pageType == null && bid.startsWith(prefixFallback))) {
+                return bid
+            }
+        }
+        return null
+    }
+
+    private fun extractFlexBrowseIds(r: JsonObject): Pair<String?, String?> {
+        val cols = r.get("flexColumns")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null to null
+        var artistId: String? = null
+        var albumId: String? = null
+        for (i in 1..2) {
+            val textEl = cols.getOrNull(i)?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("musicResponsiveListItemFlexColumnRenderer")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("text") ?: continue
+            if (artistId == null) artistId = extractBrowseIdFromRuns(textEl, "MUSIC_PAGE_TYPE_ARTIST", "UC")
+            if (albumId == null) albumId = extractBrowseIdFromRuns(textEl, "MUSIC_PAGE_TYPE_ALBUM", "MPREb_")
+            if (artistId != null && albumId != null) break
+        }
+        return artistId to albumId
     }
 
     private fun extractMusicVideoType(r: JsonObject): String? {
@@ -621,7 +659,8 @@ object YouTubeExtractor {
                 ?: "https://i.ytimg.com/vi/$id/sddefault.jpg"
             val thumb = ThumbnailUtils.upgrade(rawThumb)
 
-            songs.add(Song(id = id, title = title, artist = artist, durationSeconds = duration, thumbnailUrl = thumb))
+            val artistBrowseId = extractBrowseIdFromRuns(vr.obj("ownerText"), "MUSIC_PAGE_TYPE_ARTIST", "UC")
+            songs.add(Song(id = id, title = title, artist = artist, durationSeconds = duration, thumbnailUrl = thumb, artistBrowseId = artistBrowseId))
         }
         return songs
     }

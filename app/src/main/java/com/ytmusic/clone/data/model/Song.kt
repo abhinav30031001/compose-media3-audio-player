@@ -13,7 +13,9 @@ data class Song(
     val localFilePath: String? = null,
     val format: String = "Opus (160kbps)",
     val album: String = "",
-    val loudnessDb: Float? = null
+    val loudnessDb: Float? = null,
+    val artistBrowseId: String? = null,
+    val albumBrowseId: String? = null
 ) : Serializable {
     val durationFormatted: String
         get() {

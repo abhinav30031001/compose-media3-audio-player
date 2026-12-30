@@ -5,11 +5,13 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.annotations.SerializedName
 import com.ytmusic.clone.data.model.Song
 import java.io.File
 import java.util.Calendar
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.max
 import kotlin.math.sqrt
 
 enum class ScriptLanguage {
@@ -23,6 +25,7 @@ enum class ScriptLanguage {
     TAMIL,
     TELUGU,
     BENGALI,
+    GURMUKHI,
     OTHER
 }
 
@@ -51,7 +54,17 @@ data class TrackSignal(
     val lastPlayedMs: Long = 0L,
     val notInterested: Boolean = false,
     // Nullable for Gson compatibility when loading Schema v2 JSON files
-    val recentPlaysMs: List<Long>? = null
+    val recentPlaysMs: List<Long>? = null,
+    @SerializedName("bWins") val bWins: Double? = null,
+    @SerializedName("bLosses") val bLosses: Double? = null,
+    @SerializedName("bLastMs") val bLastMs: Long? = null,
+    @SerializedName("lastCompleteMs") val lastCompleteMs: Long? = null,
+    @SerializedName("lastSkipMs") val lastSkipMs: Long? = null,
+    @SerializedName("langMask") val langMask: Int? = null,
+    @SerializedName("earlySkipCount") val earlySkipCount: Int? = null,
+    @SerializedName("loudnessDb") val loudnessDb: Float? = null,
+    @SerializedName("artistBrowseId") val artistBrowseId: String? = null,
+    @SerializedName("albumBrowseId") val albumBrowseId: String? = null
 )
 
 data class ArtistSignal(
@@ -71,7 +84,8 @@ data class ArtistSignal(
     val dayTypeBuckets: Map<String, Int>? = null,
     // Legacy v1 compatibility field
     val rawScore: Double = 0.0,
-    val lastInteractedMs: Long = 0L
+    val lastInteractedMs: Long = 0L,
+    @SerializedName("browseId") val browseId: String? = null
 )
 
 data class LanguageSignal(
@@ -102,7 +116,31 @@ private data class TasteProfileSnapshot(
     val coldStartArtists: List<String> = emptyList(),
     val hasCompletedOnboarding: Boolean = false,
     val transitions: Map<String, Map<String, Int>> = emptyMap(),
-    val updatedAtMs: Long = 0L
+    val updatedAtMs: Long = 0L,
+    @SerializedName("pickedAtMs") val pickedAtMs: Map<String, Long>? = null,
+    @SerializedName("artistLanguages") val artistLanguages: Map<String, Map<String, Double>>? = null,
+    @SerializedName("langOutcomes") val langOutcomes: Map<String, Int>? = null
+)
+
+/** Local debug log of what was recommended and what happened. Never leaves the device. */
+data class RecLog(
+    val list: String? = null,
+    val t: Long? = null,
+    val v: Int? = null,
+    val mode: String? = null,
+    val slot: Int? = null,
+    val src: String? = null,
+    val song: String? = null,
+    val score: Float? = null,
+    val r: Float? = null
+)
+
+/** Affinity components for one artist, merged across alias keys. */
+data class AffinityParts(
+    val behaviour: Double,
+    val bucketBoost: Double,
+    val prior: Double,
+    val interactions: Int
 )
 
 data class SlotBucket(
@@ -122,7 +160,8 @@ private data class MetricsSnapshot(
     val updatedAtMs: Long = 0L,
     val rankerVersion: Int? = null,
     val slotStats: Map<String, SlotBucket>? = null,
-    val songImpressions: Map<String, SongImpression>? = null
+    val songImpressions: Map<String, SongImpression>? = null,
+    @SerializedName("recLog") val recLog: List<RecLog>? = null
 )
 
 /**
@@ -141,11 +180,11 @@ object TasteProfileStore {
     private const val SKIP_HALF_LIFE_MS = 5.0 * 24.0 * 60.0 * 60.0 * 1000.0
     private const val MAX_TRACKS = 400
     private const val MAX_ARTISTS = 200
-
-    private val ARTIST_SPLIT_REGEX = Regex(
-        """(?:\s*,\s*|\s+&\s+|\s+[x×]\s+|\s+•\s+|\s+(?:feat\.?|ft\.?|with|vs\.?)\s+|\s*/\s*)""",
-        RegexOption.IGNORE_CASE
-    )
+    private const val MAX_REC_LOG = 300
+    private const val REC_LOG_MATCH_MS = 6L * 60L * 60L * 1000L
+    private const val LANG_INTENT_WINDOW_MS = 5L * 60L * 1000L
+    private const val BACKUP_SUFFIX = ".pre-v773"
+    private const val CORRUPT_SUFFIX = ".corrupt"
 
     private val LABEL_CHANNELS = setOf(
         "t-series", "t-series bollywood classics", "t-series bhakti sagar", "t-series apna punjab",
@@ -160,9 +199,14 @@ object TasteProfileStore {
     private val lock = Any()
     private var fileRef: File? = null
     private var metricsFileRef: File? = null
+    private var prefsRef: android.content.SharedPreferences? = null
+    @Volatile private var learningPaused: Boolean = false
+    private const val PREFS_NAME = "ytmusic_taste_prefs"
+    private const val KEY_PAUSE_LEARNING = "pause_learning"
 
     private var tracks = LinkedHashMap<String, TrackSignal>()
     private var artists = LinkedHashMap<String, ArtistSignal>()
+    private var artistIdToKey = LinkedHashMap<String, String>()
     private var languages = LinkedHashMap<String, LanguageSignal>()
     private var durationPrefs = LinkedHashMap<String, Double>()
     private var coldStartLanguages = mutableListOf<String>()
@@ -175,7 +219,12 @@ object TasteProfileStore {
     private const val MAX_IMPRESSIONS = 300
     private const val IGNORE_RESET_MS = 48L * 60L * 60L * 1000L
     private const val FRESHNESS_WINDOW_MS = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0
-    private const val CURRENT_RANKER_VERSION = 3
+    private const val CURRENT_RANKER_VERSION = 4
+    private var pickedAtMs = LinkedHashMap<String, Long>()
+    private var artistLanguages = LinkedHashMap<String, Map<String, Double>>()
+    private var langOutcomes = LinkedHashMap<String, Int>()
+    private val recLog = ArrayDeque<RecLog>()
+    private var pendingLangIntent: Pair<String, Long>? = null
     private var sourceMetrics = LinkedHashMap<String, SourceMetrics>()
     private var slotStats = LinkedHashMap<String, SlotBucket>()
     private var songImpressions = LinkedHashMap<String, SongImpression>()
@@ -223,6 +272,9 @@ object TasteProfileStore {
             val mf = File(dir, METRICS_FILE_NAME)
             fileRef = f
             metricsFileRef = mf
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefsRef = prefs
+            learningPaused = prefs.getBoolean(KEY_PAUSE_LEARNING, false)
             loadFromDisk(f)
             loadMetricsFromDisk(mf)
         }
@@ -232,12 +284,18 @@ object TasteProfileStore {
         synchronized(lock) {
             tracks.clear()
             artists.clear()
+            artistIdToKey.clear()
             languages.clear()
             durationPrefs.clear()
             coldStartLanguages.clear()
             coldStartArtists.clear()
             hasCompletedOnboarding = false
             transitions.clear()
+            pickedAtMs.clear()
+            artistLanguages.clear()
+            langOutcomes.clear()
+            recLog.clear()
+            pendingLangIntent = null
             lastCompletedArtistKey = null
             lastCompletedAtMs = 0L
             sourceMetrics.clear()
@@ -254,8 +312,11 @@ object TasteProfileStore {
             lastCompletedEnergy = 0.5
             pivotEpoch = 0
             tasteVersion++
-            runCatching { fileRef?.delete() }
-            runCatching { metricsFileRef?.delete() }
+            listOfNotNull(fileRef, metricsFileRef).forEach { f ->
+                runCatching { f.delete() }
+                runCatching { File(f.path + BACKUP_SUFFIX).delete() }
+                runCatching { File(f.path + CORRUPT_SUFFIX).delete() }
+            }
         }
     }
 
@@ -265,12 +326,18 @@ object TasteProfileStore {
             metricsFileRef = null
             tracks.clear()
             artists.clear()
+            artistIdToKey.clear()
             languages.clear()
             durationPrefs.clear()
             coldStartLanguages.clear()
             coldStartArtists.clear()
             hasCompletedOnboarding = false
             transitions.clear()
+            pickedAtMs.clear()
+            artistLanguages.clear()
+            langOutcomes.clear()
+            recLog.clear()
+            pendingLangIntent = null
             lastCompletedArtistKey = null
             lastCompletedAtMs = 0L
             sourceMetrics.clear()
@@ -290,16 +357,24 @@ object TasteProfileStore {
         }
     }
 
-    fun setColdStartPriors(langs: List<ScriptLanguage>, artistsList: List<String>) {
+    fun setColdStartPriors(
+        langs: List<ScriptLanguage>,
+        artistsList: List<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
         synchronized(lock) {
             coldStartLanguages.clear()
             coldStartLanguages.addAll(langs.map { it.name }.distinct().take(4))
             coldStartArtists.clear()
-            hasCompletedOnboarding = false
             coldStartArtists.addAll(artistsList.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(8))
+            // Re-saving the same picks keeps their original timestamp; removed picks are forgotten
+            val keys = coldStartArtists.map { normalizeArtistKey(it) }.filter { it.isNotEmpty() }
+            val kept = keys.associateWith { pickedAtMs[it] ?: nowMs }
+            pickedAtMs.clear()
+            pickedAtMs.putAll(kept)
             hasCompletedOnboarding = true
             tasteVersion++
-            trimAndSaveLocked(System.currentTimeMillis())
+            trimAndSaveLocked(nowMs)
         }
     }
 
@@ -339,18 +414,18 @@ object TasteProfileStore {
 
     fun primaryArtist(artist: String, fallbackTitle: String = ""): String {
         val cleaned = artist.replace(Regex("""\s*-\s*Topic$""", RegexOption.IGNORE_CASE), "").trim()
-        val first = cleaned.split(ARTIST_SPLIT_REGEX).firstOrNull()?.trim().orEmpty()
+        val first = splitArtists(cleaned).firstOrNull().orEmpty()
         if (!isLabelChannel(first)) return first
         // Channel is a record label: try extracting "Artist - Title" or "Title | Artist"
         if (fallbackTitle.isNotBlank()) {
             val dashParts = fallbackTitle.split(Regex("""\s+[–—-]\s+"""))
             if (dashParts.size >= 2) {
-                val cand = dashParts[0].split(ARTIST_SPLIT_REGEX).firstOrNull()?.trim().orEmpty()
+                val cand = splitArtists(dashParts[0]).firstOrNull().orEmpty()
                 if (cand.length in 2..40 && !isLabelChannel(cand)) return cand
             }
             val pipeParts = fallbackTitle.split("|").map { it.trim() }.filter { it.isNotEmpty() }
             if (pipeParts.size >= 2) {
-                val last = pipeParts.last().split(ARTIST_SPLIT_REGEX).firstOrNull()?.trim().orEmpty()
+                val last = splitArtists(pipeParts.last()).firstOrNull().orEmpty()
                 if (last.length in 2..40 && !isLabelChannel(last)) return last
             }
         }
@@ -358,7 +433,7 @@ object TasteProfileStore {
     }
 
     fun normalizeArtistKey(artist: String, fallbackTitle: String = ""): String =
-        primaryArtist(artist, fallbackTitle).lowercase().replace(Regex("""\s+"""), " ").trim()
+        canonical(primaryArtist(artist, fallbackTitle).lowercase().replace(Regex("""\s+"""), " ").trim())
 
     fun detectScriptLanguage(text: String): ScriptLanguage {
         val counts = HashMap<ScriptLanguage, Int>()
@@ -375,6 +450,7 @@ object TasteProfileStore {
                 Character.UnicodeBlock.TAMIL -> ScriptLanguage.TAMIL
                 Character.UnicodeBlock.TELUGU -> ScriptLanguage.TELUGU
                 Character.UnicodeBlock.BENGALI -> ScriptLanguage.BENGALI
+                Character.UnicodeBlock.GURMUKHI -> ScriptLanguage.GURMUKHI
                 Character.UnicodeBlock.BASIC_LATIN, Character.UnicodeBlock.LATIN_1_SUPPLEMENT,
                 Character.UnicodeBlock.LATIN_EXTENDED_A, Character.UnicodeBlock.LATIN_EXTENDED_B -> ScriptLanguage.LATIN
                 else -> ScriptLanguage.OTHER
@@ -401,13 +477,30 @@ object TasteProfileStore {
     fun extractFeatures(song: Song): SongFeatures {
         val primary = primaryArtist(song.artist, song.title)
         val norm = normalizeArtistKey(song.artist, song.title)
-        val lang = detectScriptLanguage("${song.title} ${song.artist}")
+        val script = detectScriptLanguage("${song.title} ${song.artist}")
+        val lang = effectiveLanguage(script, song.title, norm)
         val bucket = durationBucket(song.durationSeconds)
         val lower = song.title.lowercase()
         val official = song.artist.endsWith(" - Topic", ignoreCase = true) ||
             lower.contains("official audio") ||
             lower.contains("official music video")
         return SongFeatures(primary, norm, lang, bucket, official)
+    }
+
+    private fun effectiveLanguage(script: ScriptLanguage, title: String, artistKey: String): ScriptLanguage {
+        if (script != ScriptLanguage.LATIN) return script
+        val code = titleTagLang(title) ?: synchronized(lock) { artistLang(artistLanguages[artistKey]) }
+        return codeScript(code) ?: script
+    }
+
+    /** Language affinity for one track, blending old script-keyed history while the inferred language is new. */
+    fun getTrackLanguageAffinity(song: Song, language: ScriptLanguage, nowMs: Long = System.currentTimeMillis()): Double {
+        val script = detectScriptLanguage("${song.title} ${song.artist}")
+        synchronized(lock) {
+            return langAffinity(language.name, script.name, langOutcomes[language.name] ?: 0) {
+                getLanguageAffinity(ScriptLanguage.valueOf(it), nowMs)
+            }
+        }
     }
 
     private fun touchSessionLocked(nowMs: Long) {
@@ -453,11 +546,29 @@ object TasteProfileStore {
         val text = song.title
         val hasHigh = HIGH_ENERGY_REGEX.containsMatchIn(text)
         val hasLow = LOW_ENERGY_REGEX.containsMatchIn(text)
-        return when {
+        val regexHint = when {
             hasHigh && !hasLow -> 0.80
             hasLow && !hasHigh -> 0.25
             hasHigh && hasLow -> 0.55
             else -> 0.50
+        }
+        val db = song.loudnessDb?.takeIf { it in -60.0f..15.0f }
+            ?: synchronized(lock) { tracks[song.id]?.loudnessDb }?.takeIf { it in -60.0f..15.0f }
+            ?: return regexHint
+        val acousticHint = ((db + 10.0) / 14.0).coerceIn(0.15, 0.90)
+        return if (hasHigh || hasLow) {
+            (0.50 * regexHint + 0.50 * acousticHint).coerceIn(0.10, 0.95)
+        } else {
+            (0.25 * regexHint + 0.75 * acousticHint).coerceIn(0.10, 0.95)
+        }
+    }
+
+    fun isLearningPaused(): Boolean = learningPaused
+
+    fun setLearningPaused(paused: Boolean) {
+        synchronized(lock) {
+            learningPaused = paused
+            prefsRef?.edit()?.putBoolean(KEY_PAUSE_LEARNING, paused)?.apply()
         }
     }
 
@@ -470,12 +581,14 @@ object TasteProfileStore {
         val route = currentAudioRoute
         val dayType = getCurrentDayType()
         synchronized(lock) {
-            val sig = artists[key] ?: return 0.0
-            val decay = if (sig.lastListenMs > 0L) decayValue(1.0, sig.lastListenMs, nowMs, LISTEN_HALF_LIFE_MS) else 0.0
+            val sigs = signalsLocked(key)
+            if (sigs.isEmpty()) return 0.0
+            val lastListen = sigs.maxOf { it.lastListenMs }
+            val decay = if (lastListen > 0L) decayValue(1.0, lastListen, nowMs, LISTEN_HALF_LIFE_MS) else 0.0
             if (decay <= 0.01) return 0.0
-            val timeHits = sig.timeBuckets[timeBucket] ?: 0
-            val routeHits = sig.routeBuckets.orEmpty()[route] ?: 0
-            val dayHits = sig.dayTypeBuckets.orEmpty()[dayType] ?: 0
+            val timeHits = sigs.sumOf { it.timeBuckets[timeBucket] ?: 0 }
+            val routeHits = sigs.sumOf { it.routeBuckets.orEmpty()[route] ?: 0 }
+            val dayHits = sigs.sumOf { it.dayTypeBuckets.orEmpty()[dayType] ?: 0 }
             val timeBonus = (timeHits * 0.015).coerceAtMost(0.06)
             val routeBonus = (routeHits * 0.012).coerceAtMost(0.05)
             val dayBonus = (dayHits * 0.010).coerceAtMost(0.04)
@@ -516,8 +629,9 @@ object TasteProfileStore {
             if (plays.isEmpty()) return 1.0
 
             val daysSinceLast = plays.minOrNull() ?: 999.0
-            // 21-day nostalgia bounce (second wind) for genuinely loved tracks
-            if (daysSinceLast >= 21.0 && sig.completeCount >= 2) return 1.10
+            // 21-day nostalgia bounce, withheld if the track was skipped after it was last completed
+            val skippedSince = sig.lastSkipMs != null && sig.lastSkipMs > (sig.lastCompleteMs ?: 0L)
+            if (daysSinceLast >= 21.0 && sig.completeCount >= 2 && !skippedSince) return 1.10
 
             val recent24h = plays.count { it <= 1.0 }
             val recent7d = plays.count { it <= 7.0 }
@@ -544,148 +658,179 @@ object TasteProfileStore {
     }
 
     fun recordPlayStart(song: Song, nowMs: Long = System.currentTimeMillis()) {
-        if (song.id.isBlank()) return
-        val bucket = getCurrentTimeBucket()
-        val feat = extractFeatures(song)
+        if (song.id.isBlank() || learningPaused) return
+        val validLoudness = song.loudnessDb?.takeIf { it in -60.0f..15.0f }
         synchronized(lock) {
-            val prevT = tracks[song.id]
-            tracks[song.id] = TrackSignal(
-                id = song.id,
+            val prev = tracks[song.id] ?: TrackSignal(song.id, song.title, song.artist)
+            // No artist or language credit here: taste is learned only from the playback outcome
+            tracks[song.id] = prev.copy(
                 title = song.title,
                 artist = song.artist,
-                playCount = (prevT?.playCount ?: 0) + 1,
-                completeCount = prevT?.completeCount ?: 0,
-                skipCount = prevT?.skipCount ?: 0,
+                playCount = prev.playCount + 1,
                 lastPlayedMs = nowMs,
-                notInterested = prevT?.notInterested ?: false,
-                recentPlaysMs = prevT?.recentPlaysMs
+                loudnessDb = validLoudness ?: prev.loudnessDb,
+                artistBrowseId = song.artistBrowseId?.takeIf { it.isNotBlank() } ?: prev.artistBrowseId,
+                albumBrowseId = song.albumBrowseId?.takeIf { it.isNotBlank() } ?: prev.albumBrowseId
             )
-            // Passive start has tiny weight (+0.15) so an immediate skip (-2.2) nets strongly negative
-            if (feat.primaryArtist.isNotBlank()) {
-                updateArtistLocked(feat.primaryArtist, likeDelta = 0.0, listenDelta = 0.15, skipDelta = 0.0, isComplete = false, isSkip = false, bucket = bucket, now = nowMs)
-            }
-            updateLanguageLocked(feat.language, delta = 0.15, isPlay = true, now = nowMs)
             tasteVersion++
             trimAndSaveLocked(nowMs)
         }
     }
 
+    /** [positionMs] is the accumulated time actually played, not the seek position. */
     fun recordPlaybackOutcome(song: Song, positionMs: Long, durationMs: Long, nowMs: Long = System.currentTimeMillis(), sleepTimerActive: Boolean = false) {
-        if (song.id.isBlank() || durationMs <= 10_000L) return
-        val ratio = positionMs.toDouble() / durationMs.toDouble()
+        if (song.id.isBlank() || durationMs <= 10_000L || learningPaused) return
         val bucket = getCurrentTimeBucket()
         val feat = extractFeatures(song)
         synchronized(lock) {
-            if (positionMs in 0L..4_999L && ratio < 0.75) {
-                // Accidental tap (< 5s): ignore so fat-finger skips don't poison taste, streak, or nostalgia bounce
-                return
-            }
+            // Accidental tap (< 5s): no effect on taste, streak or session
+            if (positionMs < 5_000L && positionMs.toDouble() / durationMs < 0.75) return
             touchSessionLocked(nowMs)
             val prevT = tracks[song.id] ?: TrackSignal(song.id, song.title, song.artist)
             val existingRecent = prevT.recentPlaysMs.orEmpty()
             val lastMeaningfulMs = existingRecent.lastOrNull() ?: 0L
-            val isReplay = !sleepTimerActive && prevT.completeCount >= 1 && lastMeaningfulMs > 0L && (nowMs - lastMeaningfulMs) in 0L..SESSION_TRANSITION_GAP_MS && ratio >= 0.75
-            val sleepMult = if (sleepTimerActive) 0.5 else 1.0
-            val earlySessionSkipMult = if (sessionTrackIndex < 2) 0.5 else 1.0
-            val updatedRecent = if (!sleepTimerActive) (existingRecent + nowMs).takeLast(5) else existingRecent
-            val artistForCredit = feat.primaryArtist
-            when {
-                ratio >= 0.75 -> {
-                    val delta = (if (isReplay) 3.0 else 2.5) * sleepMult
-                    tracks[song.id] = prevT.copy(
-                        completeCount = prevT.completeCount + 1,
-                        lastPlayedMs = nowMs,
-                        recentPlaysMs = updatedRecent
-                    )
-                    if (artistForCredit.isNotBlank()) {
-                        updateArtistLocked(artistForCredit, likeDelta = 0.0, listenDelta = delta, skipDelta = 0.0, isComplete = true, isSkip = false, bucket = bucket, now = nowMs)
-                    }
-                    updateLanguageLocked(feat.language, delta = delta, isPlay = false, now = nowMs)
-                    updateDurationPrefLocked(feat.durationBucket, delta = 0.6 * sleepMult)
-                    if (!sleepTimerActive) {
-                        recordTransitionLocked(feat.normalizedArtist, nowMs)
-                    }
-                    pushSessionEventLocked(song, isPositive = true, now = nowMs)
-                    lastCompletedEnergy = estimateEnergyHint(song)
-                    prevTrackCompleted = true
-                    consecutiveSkipStreak = 0
-                    lastSkippedArtistKeys.clear()
-                    sessionTrackIndex++
-                }
-                ratio < 0.20 || positionMs < 30_000L -> {
-                    // Early skip: strong negative signal (softened 0.5x on session track #1-2)
-                    tracks[song.id] = prevT.copy(skipCount = prevT.skipCount + 1, lastPlayedMs = nowMs)
-                    if (artistForCredit.isNotBlank()) {
-                        updateArtistLocked(artistForCredit, likeDelta = 0.0, listenDelta = 0.0, skipDelta = 2.2 * earlySessionSkipMult, isComplete = false, isSkip = true, bucket = bucket, now = nowMs)
-                    }
-                    updateLanguageLocked(feat.language, delta = -0.5 * earlySessionSkipMult, isPlay = false, now = nowMs)
-                    updateDurationPrefLocked(feat.durationBucket, delta = -0.3 * earlySessionSkipMult)
-                    pushSessionEventLocked(song, isPositive = false, now = nowMs)
-                    prevTrackCompleted = false
-                    consecutiveSkipStreak++
-                    if (feat.normalizedArtist.isNotBlank()) {
-                        lastSkippedArtistKeys.addLast(feat.normalizedArtist)
-                        while (lastSkippedArtistKeys.size > 3) lastSkippedArtistKeys.removeFirst()
-                    }
-                    if (consecutiveSkipStreak >= 3) {
-                        lastSkippedArtistKeys.forEach { sessionCooldownArtists[it] = nowMs }
-                        lastSkippedArtistKeys.clear()
-                        consecutiveSkipStreak = 0
-                        pivotEpoch++
-                    }
-                    sessionTrackIndex++
-                }
-                ratio < 0.65 -> {
-                    // Mid-track skip (30s..65%): moderate negative signal (softened 0.5x on session track #1-2)
-                    tracks[song.id] = prevT.copy(skipCount = prevT.skipCount + 1, lastPlayedMs = nowMs)
-                    if (artistForCredit.isNotBlank()) {
-                        updateArtistLocked(artistForCredit, likeDelta = 0.0, listenDelta = 0.0, skipDelta = 0.9 * earlySessionSkipMult, isComplete = false, isSkip = true, bucket = bucket, now = nowMs)
-                    }
-                    pushSessionEventLocked(song, isPositive = false, now = nowMs)
-                    prevTrackCompleted = false
-                    consecutiveSkipStreak++
-                    if (feat.normalizedArtist.isNotBlank()) {
-                        lastSkippedArtistKeys.addLast(feat.normalizedArtist)
-                        while (lastSkippedArtistKeys.size > 3) lastSkippedArtistKeys.removeFirst()
-                    }
-                    if (consecutiveSkipStreak >= 3) {
-                        lastSkippedArtistKeys.forEach { sessionCooldownArtists[it] = nowMs }
-                        lastSkippedArtistKeys.clear()
-                        consecutiveSkipStreak = 0
-                        pivotEpoch++
-                    }
-                    sessionTrackIndex++
-                }
-                else -> {
-                    // 65%..75% listen: gentle positive signal, keeps session momentum and resets skip streak
-                    tracks[song.id] = prevT.copy(lastPlayedMs = nowMs, recentPlaysMs = updatedRecent)
-                    if (artistForCredit.isNotBlank()) {
-                        updateArtistLocked(artistForCredit, likeDelta = 0.0, listenDelta = 0.8 * sleepMult, skipDelta = 0.0, isComplete = false, isSkip = false, bucket = bucket, now = nowMs)
-                    }
-                    updateLanguageLocked(feat.language, delta = 0.6 * sleepMult, isPlay = false, now = nowMs)
-                    pushSessionEventLocked(song, isPositive = true, now = nowMs)
-                    lastCompletedEnergy = estimateEnergyHint(song)
-                    prevTrackCompleted = true
-                    consecutiveSkipStreak = 0
-                    lastSkippedArtistKeys.clear()
-                    sessionTrackIndex++
-                }
+            val isReplay = !sleepTimerActive && prevT.completeCount >= 1 && lastMeaningfulMs > 0L &&
+                (nowMs - lastMeaningfulMs) in 0L..SESSION_TRANSITION_GAP_MS &&
+                positionMs.toDouble() / durationMs >= 0.75
+            val out = evaluateOutcome(positionMs, durationMs, sleepTimerActive, sessionTrackIndex, isReplay) ?: return
+
+            // Seed from the legacy counters BEFORE they are incremented, or this outcome counts twice
+            val arm = armOf(prevT, nowMs).update(out.r, out.m, nowMs)
+            val positiveFlow = out.completion >= 0.65
+            tracks[song.id] = prevT.copy(
+                completeCount = prevT.completeCount + if (out.completed) 1 else 0,
+                skipCount = prevT.skipCount + if (out.skipped) 1 else 0,
+                lastPlayedMs = nowMs,
+                recentPlaysMs = if (positiveFlow && !sleepTimerActive) (existingRecent + nowMs).takeLast(5) else prevT.recentPlaysMs,
+                bWins = arm.wins,
+                bLosses = arm.losses,
+                bLastMs = arm.lastMs,
+                lastCompleteMs = if (out.completed) nowMs else prevT.lastCompleteMs,
+                lastSkipMs = if (out.earlySkip) nowMs else prevT.lastSkipMs,
+                earlySkipCount = (prevT.earlySkipCount ?: 0) + if (out.earlySkip) 1 else 0,
+                loudnessDb = song.loudnessDb?.takeIf { it in -60.0f..15.0f } ?: prevT.loudnessDb,
+                artistBrowseId = song.artistBrowseId?.takeIf { it.isNotBlank() } ?: prevT.artistBrowseId,
+                albumBrowseId = song.albumBrowseId?.takeIf { it.isNotBlank() } ?: prevT.albumBrowseId
+            )
+
+            val soloBid = song.artistBrowseId?.takeIf { it.isNotBlank() && !isLabelChannel(song.artist) && splitArtists(song.artist).size <= 1 }
+            if (feat.primaryArtist.isNotBlank()) {
+                updateArtistLocked(
+                    feat.primaryArtist,
+                    likeDelta = 0.0,
+                    listenDelta = max(out.delta, 0.0),
+                    skipDelta = max(-out.delta, 0.0),
+                    isComplete = out.completed,
+                    isSkip = out.skipped,
+                    bucket = bucket,
+                    now = nowMs,
+                    browseId = soloBid
+                )
             }
+            // Secondary/collab artist credit (0.4x) so featured singers are not ignored
+            if (out.delta > 0.0) {
+                val primaryKey = feat.normalizedArtist
+                splitArtists(song.artist).drop(1)
+                    .map { it.replace(Regex("""\s*-\s*Topic$""", RegexOption.IGNORE_CASE), "").trim() }
+                    .filter { it.isNotBlank() && !isLabelChannel(it) && normalizeArtistKey(it) != primaryKey }
+                    .distinctBy { normalizeArtistKey(it) }
+                    .take(2)
+                    .forEach { sec ->
+                        updateArtistLocked(
+                            sec,
+                            likeDelta = 0.0,
+                            listenDelta = out.delta * 0.4,
+                            skipDelta = 0.0,
+                            isComplete = false,
+                            isSkip = false,
+                            bucket = bucket,
+                            now = nowMs
+                        )
+                    }
+            }
+            // Language scores move less on skips than artist scores do (0.5 per full skip)
+            val langDelta = if (out.delta >= 0.0) out.delta else out.delta * (0.5 / 2.2)
+            updateLanguageLocked(feat.language, delta = langDelta, isPlay = true, now = nowMs)
+            langOutcomes[feat.language.name] = (langOutcomes[feat.language.name] ?: 0) + 1
+            updateDurationPrefLocked(feat.durationBucket, delta = out.durationPrefDelta)
+
+            if (out.completed) {
+                addLanguageEvidenceLocked(song, feat.normalizedArtist, nowMs)
+                if (!sleepTimerActive) recordTransitionLocked(feat.normalizedArtist, nowMs)
+            }
+
+            if (out.skipped) {
+                pushSessionEventLocked(song, isPositive = false, now = nowMs)
+                prevTrackCompleted = false
+                consecutiveSkipStreak++
+                if (feat.normalizedArtist.isNotBlank()) {
+                    lastSkippedArtistKeys.addLast(feat.normalizedArtist)
+                    while (lastSkippedArtistKeys.size > 3) lastSkippedArtistKeys.removeFirst()
+                }
+                if (consecutiveSkipStreak >= 3) {
+                    lastSkippedArtistKeys.forEach { sessionCooldownArtists[it] = nowMs }
+                    lastSkippedArtistKeys.clear()
+                    consecutiveSkipStreak = 0
+                    pivotEpoch++
+                }
+            } else if (positiveFlow) {
+                pushSessionEventLocked(song, isPositive = true, now = nowMs)
+                lastCompletedEnergy = estimateEnergyHint(song)
+                prevTrackCompleted = true
+                consecutiveSkipStreak = 0
+                lastSkippedArtistKeys.clear()
+            }
+            sessionTrackIndex++
             tasteVersion++
             trimAndSaveLocked(nowMs)
+            fillRecLogLocked(song.id, out.r, nowMs)
         }
     }
 
+    private fun addLanguageEvidenceLocked(song: Song, artistKey: String, nowMs: Long) {
+        if (artistKey.isBlank()) return
+        val track = tracks[song.id] ?: return
+        val script = detectScriptLanguage("${song.title} ${song.artist}")
+        val found = mutableListOf<Pair<LangSource, String>>()
+        when (script) {
+            ScriptLanguage.GURMUKHI -> found.add(LangSource.GURMUKHI to "pa")
+            ScriptLanguage.DEVANAGARI -> found.add(LangSource.DEVANAGARI to "hi")
+            ScriptLanguage.ARABIC -> found.add(LangSource.ARABIC to "ur")
+            else -> Unit
+        }
+        titleTagLang(song.title)?.let { found.add(LangSource.TAG to it) }
+        pendingLangIntent?.let { (code, at) ->
+            val age = nowMs - at
+            if (age !in 0L..LANG_INTENT_WINDOW_MS) {
+                pendingLangIntent = null
+            } else if (script == ScriptLanguage.LATIN) {
+                found.add(LangSource.INTENT to code)
+                pendingLangIntent = null
+            }
+        }
+        var mask = track.langMask ?: 0
+        for ((source, code) in found) {
+            if (mask and source.bit != 0) continue
+            mask = mask or source.bit
+            val evidence = artistLanguages[artistKey].orEmpty().toMutableMap()
+            evidence[code] = (evidence[code] ?: 0.0) + source.weight
+            artistLanguages[artistKey] = evidence
+        }
+        tracks[song.id] = track.copy(langMask = mask)
+    }
+
     fun recordLike(song: Song, liked: Boolean, nowMs: Long = System.currentTimeMillis()) {
-        if (song.id.isBlank()) return
+        if (song.id.isBlank() || learningPaused) return
         val bucket = getCurrentTimeBucket()
         val feat = extractFeatures(song)
         synchronized(lock) {
             val prevT = tracks[song.id] ?: TrackSignal(song.id, song.title, song.artist)
             tracks[song.id] = prevT.copy(
                 notInterested = if (liked) false else prevT.notInterested,
+                earlySkipCount = if (liked) 0 else prevT.earlySkipCount,
                 lastPlayedMs = prevT.lastPlayedMs
             )
+            val soloBid = song.artistBrowseId?.takeIf { it.isNotBlank() && !isLabelChannel(song.artist) && splitArtists(song.artist).size <= 1 }
             if (feat.primaryArtist.isNotBlank()) {
                 updateArtistLocked(
                     feat.primaryArtist,
@@ -695,14 +840,34 @@ object TasteProfileStore {
                     isComplete = false,
                     isSkip = false,
                     bucket = bucket,
-                    now = nowMs
+                    now = nowMs,
+                    browseId = soloBid
                 )
             }
+            if (liked && feat.primaryArtist.isNotBlank()) {
+                val primaryKey = feat.normalizedArtist
+                splitArtists(song.artist).drop(1)
+                    .map { it.replace(Regex("""\s*-\s*Topic$""", RegexOption.IGNORE_CASE), "").trim() }
+                    .filter { it.isNotBlank() && !isLabelChannel(it) && normalizeArtistKey(it) != primaryKey }
+                    .distinctBy { normalizeArtistKey(it) }
+                    .take(2)
+                    .forEach { sec ->
+                        updateArtistLocked(
+                            sec, likeDelta = 1.6, listenDelta = 0.0, skipDelta = 0.0,
+                            isComplete = false, isSkip = false, bucket = bucket, now = nowMs
+                        )
+                    }
+            }
             updateLanguageLocked(feat.language, delta = if (liked) 2.5 else -0.5, isPlay = false, now = nowMs)
-            pushSessionEventLocked(song, isPositive = liked, now = nowMs)
             if (liked) {
+                // Explicit Like clears prior short-term skip penalty for this artist in the current session
+                if (feat.normalizedArtist.isNotBlank()) {
+                    sessionEvents.removeAll { !it.isPositive && normalizeArtistKey(it.song.artist, it.song.title) == feat.normalizedArtist }
+                    sessionCooldownArtists.remove(feat.normalizedArtist)
+                }
                 consecutiveSkipStreak = 0
                 lastSkippedArtistKeys.clear()
+                pushSessionEventLocked(song, isPositive = true, now = nowMs)
             }
             tasteVersion++
             trimAndSaveLocked(nowMs)
@@ -710,14 +875,23 @@ object TasteProfileStore {
     }
 
     fun recordNotInterested(song: Song, nowMs: Long = System.currentTimeMillis()) {
-        if (song.id.isBlank()) return
+        if (song.id.isBlank() || learningPaused) return
         val bucket = getCurrentTimeBucket()
         val feat = extractFeatures(song)
         synchronized(lock) {
             val prevT = tracks[song.id] ?: TrackSignal(song.id, song.title, song.artist)
-            tracks[song.id] = prevT.copy(notInterested = true, skipCount = prevT.skipCount + 2, lastPlayedMs = nowMs)
+            val arm = armOf(prevT, nowMs).update(r = 0.0, m = 1.0, now = nowMs)
+            tracks[song.id] = prevT.copy(
+                notInterested = true, skipCount = prevT.skipCount + 2, lastPlayedMs = nowMs,
+                bWins = arm.wins, bLosses = arm.losses, bLastMs = arm.lastMs, lastSkipMs = nowMs
+            )
             if (feat.primaryArtist.isNotBlank()) {
-                updateArtistLocked(feat.primaryArtist, likeDelta = 0.0, listenDelta = 0.0, skipDelta = 4.5, isComplete = false, isSkip = true, bucket = bucket, now = nowMs)
+                val soloBid = song.artistBrowseId?.takeIf { it.isNotBlank() && !isLabelChannel(song.artist) && splitArtists(song.artist).size <= 1 }
+                val mappedKey = soloBid?.let { artistIdToKey[it] } ?: feat.normalizedArtist
+                val sigs = signalsLocked(mappedKey)
+                val isLovedArtist = sigs.any { it.likeScore > 0.0 || it.completeCount >= 2 }
+                val artistSkipPenalty = if (isLovedArtist) 1.0 else 4.5
+                updateArtistLocked(feat.primaryArtist, likeDelta = 0.0, listenDelta = 0.0, skipDelta = artistSkipPenalty, isComplete = false, isSkip = true, bucket = bucket, now = nowMs, browseId = soloBid)
             }
             updateLanguageLocked(feat.language, delta = -1.2, isPlay = false, now = nowMs)
             pushSessionEventLocked(song, isPositive = false, now = nowMs)
@@ -732,11 +906,20 @@ object TasteProfileStore {
     }
 
     fun recordSearchIntent(query: String) {
+        if (learningPaused) return
         val clean = query.trim()
         if (clean.length < 3 || clean.contains("http", ignoreCase = true)) return
         synchronized(lock) {
             searchIntents.removeAll { it.equals(clean, ignoreCase = true) }
             searchIntents.addLast(clean)
+            val lower = clean.lowercase()
+            val code = when {
+                "punjabi" in lower -> "pa"
+                "hindi" in lower -> "hi"
+                "urdu" in lower -> "ur"
+                else -> null
+            }
+            if (code != null) pendingLangIntent = code to System.currentTimeMillis()
             while (searchIntents.size > 4) searchIntents.removeFirst()
             tasteVersion++
         }
@@ -768,7 +951,10 @@ object TasteProfileStore {
         val toKey = normalizeArtistKey(toArtist)
         if (fromKey.isBlank() || toKey.isBlank() || fromKey == toKey) return 0.0
         synchronized(lock) {
-            val count = transitions[fromKey]?.get(toKey) ?: 0
+            val count = keysFor(fromKey).sumOf { from ->
+                val row = transitions[from]
+                keysFor(toKey).sumOf { to -> row?.get(to) ?: 0 }
+            }
             return (count * 0.06).coerceAtMost(0.25)
         }
     }
@@ -799,9 +985,9 @@ object TasteProfileStore {
         val key = normalizeArtistKey(artist)
         synchronized(lock) {
             val totalOutcomes = artists.values.sumOf { it.completeCount + it.skipCount }.coerceAtLeast(1)
-            val sig = if (key.isBlank()) null else artists[key]
-            val wins = sig?.completeCount ?: 0
-            val losses = sig?.skipCount ?: 0
+            val sigs = signalsLocked(key)
+            val wins = sigs.sumOf { it.completeCount }
+            val losses = sigs.sumOf { it.skipCount }
             val n = wins + losses
             val meanReward = (wins + 1.0) / (n + 2.0) // Beta(1,1) prior: 0.5 for unseen, <0.5 for skipped, >0.5 for completed
             val explore = (0.35 * sqrt(2.0 * ln(totalOutcomes.toDouble() + 2.0) / (n + 1).toDouble())).coerceAtMost(0.45)
@@ -842,9 +1028,10 @@ object TasteProfileStore {
         val key = normalizeArtistKey(artist)
         if (key.isEmpty()) return 0.0
         synchronized(lock) {
-            val sig = artists[key] ?: return 0.0
-            val denom = (sig.completeCount + sig.skipCount).toDouble() + 3.0
-            return (sig.skipCount.toDouble() / denom).coerceIn(0.0, 0.60)
+            val sigs = signalsLocked(key)
+            val skips = sigs.sumOf { it.skipCount }
+            val denom = (sigs.sumOf { it.completeCount } + skips).toDouble() + 3.0
+            return (skips.toDouble() / denom).coerceIn(0.0, 0.60)
         }
     }
 
@@ -866,10 +1053,7 @@ object TasteProfileStore {
     fun getArtistInteractionCount(artist: String): Int {
         val key = normalizeArtistKey(artist)
         if (key.isEmpty()) return 0
-        synchronized(lock) {
-            val sig = artists[key] ?: return 0
-            return sig.completeCount + sig.skipCount + (if (sig.likeScore != 0.0) 1 else 0)
-        }
+        synchronized(lock) { return interactionsLocked(signalsLocked(key)) }
     }
 
     private data class TasteBackupBundle(
@@ -880,25 +1064,9 @@ object TasteProfileStore {
 
     fun exportBackupJson(): String {
         synchronized(lock) {
-            val profile = TasteProfileSnapshot(
-                schemaVersion = 2,
-                tracks = tracks.toMap(),
-                artists = artists.toMap(),
-                languages = languages.toMap(),
-                durationPrefs = durationPrefs.toMap(),
-                coldStartLanguages = coldStartLanguages.toList(),
-                coldStartArtists = coldStartArtists.toList(),
-                hasCompletedOnboarding = hasCompletedOnboarding,
-                transitions = transitions.mapValues { it.value.toMap() },
-                updatedAtMs = System.currentTimeMillis()
-            )
-            val metrics = MetricsSnapshot(
-                sources = sourceMetrics.toMap(),
-                updatedAtMs = System.currentTimeMillis(),
-                rankerVersion = CURRENT_RANKER_VERSION,
-                slotStats = slotStats.toMap(),
-                songImpressions = songImpressions.toMap()
-            )
+            val now = System.currentTimeMillis()
+            val profile = profileSnapshotLocked(now)
+            val metrics = metricsSnapshotLocked(now)
             return gson.toJson(TasteBackupBundle(1, profile, metrics))
         }
     }
@@ -909,50 +1077,106 @@ object TasteProfileStore {
             val bundle = gson.fromJson(rawJson, TasteBackupBundle::class.java) ?: return false
             val profile = bundle.tasteProfile ?: return false
             synchronized(lock) {
-                tracks.clear()
-                tracks.putAll(profile.tracks)
-                artists.clear()
-                artists.putAll(profile.artists)
-                languages.clear()
-                languages.putAll(profile.languages)
-                durationPrefs.clear()
-                durationPrefs.putAll(profile.durationPrefs)
-                coldStartLanguages.clear()
-                coldStartLanguages.addAll(profile.coldStartLanguages)
-                coldStartArtists.clear()
-                coldStartArtists.addAll(profile.coldStartArtists)
-                hasCompletedOnboarding = profile.hasCompletedOnboarding
-                transitions.clear()
-                profile.transitions.forEach { (k, v) -> transitions[k] = v.toMutableMap() }
-                bundle.metrics?.let { m ->
-                    sourceMetrics.clear()
-                    m.sources?.let { sourceMetrics.putAll(it) }
-                    slotStats.clear()
-                    m.slotStats?.let { slotStats.putAll(it) }
-                    songImpressions.clear()
-                    m.songImpressions?.let { songImpressions.putAll(it) }
-                    saveMetricsLocked()
+                val now = System.currentTimeMillis()
+                val prevProfile = profileSnapshotLocked(now)
+                val prevMetrics = metricsSnapshotLocked(now)
+                try {
+                    applyProfileLocked(profile)
+                    bundle.metrics?.let { applyMetricsLocked(it) }
+                } catch (t: Throwable) {
+                    applyProfileLocked(prevProfile)
+                    applyMetricsLocked(prevMetrics)
+                    throw t
                 }
+                migratePickedLocked(now)
                 tasteVersion++
-                trimAndSaveLocked(System.currentTimeMillis())
+                saveMetricsLocked()
+                trimAndSaveLocked(now)
             }
             true
         }.getOrDefault(false)
     }
 
-    fun getArtistAffinity(artist: String, nowMs: Long = System.currentTimeMillis()): Double {
+    private fun signalsLocked(canon: String): List<ArtistSignal> =
+        if (canon.isBlank()) emptyList() else keysFor(canon).mapNotNull { artists[it] }
+
+    private fun interactionsLocked(sigs: List<ArtistSignal>): Int =
+        sigs.sumOf { it.completeCount + it.skipCount } + (if (sigs.any { it.likeScore != 0.0 }) 1 else 0)
+
+    fun getAffinityParts(artist: String, nowMs: Long = System.currentTimeMillis()): AffinityParts {
         val key = normalizeArtistKey(artist)
-        if (key.isBlank()) return 0.0
+        if (key.isBlank()) return AffinityParts(0.0, 1.0, 0.0, 0)
+        val timeBucket = getCurrentTimeBucket()
         synchronized(lock) {
-            val pickedPrior = if (coldStartArtists.any { normalizeArtistKey(it) == key }) 6.0 else 0.0
-            val sig = artists[key]
-            if (sig == null) return pickedPrior
-            val likeDecayed = decayValue(sig.likeScore, sig.lastLikeMs, nowMs, LIKE_HALF_LIFE_MS)
-            val listenDecayed = decayValue(sig.listenScore, sig.lastListenMs, nowMs, LISTEN_HALF_LIFE_MS)
-            val skipDecayed = decayValue(sig.skipScore, sig.lastSkipMs, nowMs, SKIP_HALF_LIFE_MS)
-            val bucketBoost = if ((sig.timeBuckets[getCurrentTimeBucket()] ?: 0) >= 2) 1.15 else 1.0
-            return (((likeDecayed + listenDecayed - skipDecayed) * bucketBoost) + pickedPrior).coerceAtLeast(-15.0)
+            val picked = coldStartArtists.any { normalizeArtistKey(it) == key }
+            val prior = if (picked) pickedPrior(pickedAtMs[key] ?: nowMs, nowMs) else 0.0
+            val sigs = signalsLocked(key)
+            val behaviour = sigs.sumOf { sig ->
+                decayValue(sig.likeScore, sig.lastLikeMs, nowMs, LIKE_HALF_LIFE_MS) +
+                    decayValue(sig.listenScore, sig.lastListenMs, nowMs, LISTEN_HALF_LIFE_MS) -
+                    decayValue(sig.skipScore, sig.lastSkipMs, nowMs, SKIP_HALF_LIFE_MS)
+            }
+            val bucketBoost = if (sigs.sumOf { it.timeBuckets[timeBucket] ?: 0 } >= 2) 1.15 else 1.0
+            return AffinityParts(behaviour, bucketBoost, prior, interactionsLocked(sigs))
         }
+    }
+
+    /** Raw (unnormalized) affinity, used for ordering artists. */
+    fun getArtistAffinity(artist: String, nowMs: Long = System.currentTimeMillis(), browseId: String? = null): Double {
+        val mapped = browseId?.trim()?.let { synchronized(lock) { artistIdToKey[it] } }
+        val effectiveArtist = if (!mapped.isNullOrBlank()) synchronized(lock) { artists[mapped]?.name ?: artist } else artist
+        val p = getAffinityParts(effectiveArtist, nowMs)
+        return (p.behaviour * p.bucketBoost + p.prior).coerceAtLeast(-15.0)
+    }
+
+    /** Affinity in [0, 1] as used by the ranker; 0.5 is neutral. */
+    fun getArtistAffinityNorm(artist: String, nowMs: Long = System.currentTimeMillis(), browseId: String? = null): Double {
+        val mapped = browseId?.trim()?.let { synchronized(lock) { artistIdToKey[it] } }
+        val effectiveArtist = if (!mapped.isNullOrBlank()) synchronized(lock) { artists[mapped]?.name ?: artist } else artist
+        val p = getAffinityParts(effectiveArtist, nowMs)
+        return affinityNorm(p.behaviour, p.bucketBoost, p.prior, p.interactions.toDouble())
+    }
+
+    private fun armOf(sig: TrackSignal, nowMs: Long): Arm = seedArm(
+        sig.bWins, sig.bLosses, sig.bLastMs, sig.completeCount, sig.skipCount,
+        sig.recentPlaysMs?.lastOrNull() ?: sig.lastPlayedMs.takeIf { it > 0L }, nowMs
+    )
+
+    fun getTrackArm(songId: String, nowMs: Long = System.currentTimeMillis()): Arm =
+        synchronized(lock) { tracks[songId]?.let { armOf(it, nowMs) } ?: Arm(0.0, 0.0, nowMs) }
+
+    fun getTrackQuality(songId: String, nowMs: Long = System.currentTimeMillis()): Double =
+        getTrackArm(songId, nowMs).q(nowMs)
+
+    fun getNovelty(songId: String, auth: Double, nowMs: Long = System.currentTimeMillis()): Double =
+        synchronized(lock) {
+            novelty(
+                plays = tracks[songId]?.playCount ?: 0,
+                impressions = songImpressions[songId]?.impressions ?: 0,
+                arm = getTrackArm(songId, nowMs),
+                auth = auth,
+                now = nowMs
+            )
+        }
+
+    fun logRecommendations(entries: List<RecLog>) {
+        if (entries.isEmpty() || learningPaused) return
+        synchronized(lock) {
+            entries.forEach { recLog.addLast(it.copy(v = CURRENT_RANKER_VERSION)) }
+            while (recLog.size > MAX_REC_LOG) recLog.removeFirst()
+            saveMetricsLocked()
+        }
+    }
+
+    fun getRecLog(): List<RecLog> = synchronized(lock) { recLog.toList() }
+
+    private fun fillRecLogLocked(songId: String, r: Double, nowMs: Long) {
+        val i = recLog.indexOfLast {
+            it.song == songId && it.r == null && (nowMs - (it.t ?: 0L)) in 0L..REC_LOG_MATCH_MS
+        }
+        if (i < 0) return
+        recLog[i] = recLog[i].copy(r = r.toFloat())
+        saveMetricsLocked()
     }
 
     fun getLanguageAffinity(lang: ScriptLanguage, nowMs: Long = System.currentTimeMillis()): Double {
@@ -981,11 +1205,8 @@ object TasteProfileStore {
         synchronized(lock) {
             val sig = tracks[songId] ?: return 0.0
             if (sig.notInterested) return -100.0
-            var mod = ln(1.0 + sig.completeCount.toDouble()) * 2.0 - sig.skipCount * 2.0
-            val hoursSincePlay = (nowMs - sig.lastPlayedMs).coerceAtLeast(0L) / (60.0 * 60.0 * 1000.0)
-            if (hoursSincePlay < 3.0) mod -= 4.5
-            else if (hoursSincePlay < 12.0) mod -= 1.5
-            return mod
+            // Short-term replay dampening is owned by getFatigueMultiplier() to avoid double-penalty & clamp saturation
+            return ln(1.0 + sig.completeCount.toDouble()) * 2.0
         }
     }
 
@@ -993,7 +1214,8 @@ object TasteProfileStore {
         synchronized(lock) {
             val sig = tracks[songId] ?: return false
             if (sig.notInterested) return true
-            if (sig.skipCount >= 3 && sig.completeCount == 0) {
+            val trueEarlySkips = sig.earlySkipCount ?: sig.skipCount
+            if (trueEarlySkips >= 3 && sig.completeCount == 0) {
                 val ageMs = (nowMs - sig.lastPlayedMs).coerceAtLeast(0L)
                 return sig.lastPlayedMs <= 0L || ageMs < 30L * 24L * 60L * 60L * 1000L
             }
@@ -1095,20 +1317,27 @@ object TasteProfileStore {
         shelves: List<Pair<String, List<String>>>,
         nowMs: Long = System.currentTimeMillis()
     ) {
-        if (shelves.isEmpty()) return
+        if (shelves.isEmpty() || learningPaused) return
         synchronized(lock) {
+            var anyChanged = false
             for ((source, songIds) in shelves) {
                 if (source.isBlank() || songIds.isEmpty()) continue
-                val cur = sourceMetrics[source] ?: SourceMetrics(source)
-                sourceMetrics[source] = cur.copy(impressions = cur.impressions + songIds.size)
+                var countedForSource = 0
 
                 for ((idx, songId) in songIds.withIndex()) {
+                    if (songId.isBlank()) continue
+                    val prev = songImpressions[songId]
+                    val elapsed = if (prev != null) (nowMs - prev.lastSessionMs).coerceAtLeast(0L) else Long.MAX_VALUE
+                    val isNewSession = prev == null || elapsed >= SESSION_TRANSITION_GAP_MS
+                    // 30-minute visibility debounce: repeated recomposes/refreshes in the same session do not inflate stats
+                    if (!isNewSession) continue
+
                     val bName = slotBucketName(idx)
                     val sb = slotStats[bName] ?: SlotBucket()
                     slotStats[bName] = sb.copy(impressions = sb.impressions + 1)
+                    countedForSource++
+                    anyChanged = true
 
-                    if (songId.isBlank()) continue
-                    val prev = songImpressions[songId]
                     if (prev == null) {
                         songImpressions[songId] = SongImpression(
                             impressions = 1,
@@ -1117,18 +1346,21 @@ object TasteProfileStore {
                             lastSessionMs = nowMs
                         )
                     } else {
-                        val elapsed = (nowMs - prev.lastSessionMs).coerceAtLeast(0L)
                         val baseStreak = if (elapsed >= IGNORE_RESET_MS) 0 else prev.ignoredStreak
-                        val isNewSession = elapsed >= SESSION_TRANSITION_GAP_MS
                         songImpressions[songId] = prev.copy(
                             impressions = prev.impressions + 1,
-                            ignoredStreak = if (isNewSession) baseStreak + 1 else baseStreak,
+                            ignoredStreak = baseStreak + 1,
                             firstSeenMs = if (prev.firstSeenMs > 0L) prev.firstSeenMs else nowMs,
-                            lastSessionMs = if (isNewSession) nowMs else prev.lastSessionMs
+                            lastSessionMs = nowMs
                         )
                     }
                 }
+                if (countedForSource > 0) {
+                    val cur = sourceMetrics[source] ?: SourceMetrics(source)
+                    sourceMetrics[source] = cur.copy(impressions = cur.impressions + countedForSource)
+                }
             }
+            if (!anyChanged) return
             if (songImpressions.size > MAX_IMPRESSIONS) {
                 val dropCount = songImpressions.size - MAX_IMPRESSIONS
                 val dropKeys = songImpressions.entries
@@ -1142,7 +1374,7 @@ object TasteProfileStore {
     }
 
     fun recordImpressions(source: String, count: Int = 1) {
-        if (source.isBlank() || count <= 0) return
+        if (source.isBlank() || count <= 0 || learningPaused) return
         synchronized(lock) {
             val cur = sourceMetrics[source] ?: SourceMetrics(source)
             sourceMetrics[source] = cur.copy(impressions = cur.impressions + count)
@@ -1151,7 +1383,7 @@ object TasteProfileStore {
     }
 
     fun recordTap(source: String, songId: String = "", slotIndex: Int = -1, nowMs: Long = System.currentTimeMillis()) {
-        if (source.isBlank()) return
+        if (source.isBlank() || learningPaused) return
         synchronized(lock) {
             val cur = sourceMetrics[source] ?: SourceMetrics(source)
             sourceMetrics[source] = cur.copy(taps = cur.taps + 1)
@@ -1204,7 +1436,9 @@ object TasteProfileStore {
             val sig = songImpressions[songId] ?: return 0.0
             val elapsed = (nowMs - sig.lastSessionMs).coerceAtLeast(0L)
             if (elapsed >= IGNORE_RESET_MS || sig.ignoredStreak < 3) return 0.0
-            return (-0.12 * (sig.ignoredStreak - 2)).coerceIn(-0.30, 0.0)
+            val basePenalty = (-0.12 * (sig.ignoredStreak - 2)).coerceIn(-0.30, 0.0)
+            val decayFactor = (1.0 - elapsed.toDouble() / IGNORE_RESET_MS.toDouble()).coerceIn(0.0, 1.0)
+            return (basePenalty * decayFactor).coerceIn(-0.30, 0.0)
         }
     }
 
@@ -1221,7 +1455,7 @@ object TasteProfileStore {
     }
 
     fun recordSourceOutcome(source: String, completed: Boolean) {
-        if (source.isBlank()) return
+        if (source.isBlank() || learningPaused) return
         synchronized(lock) {
             val cur = sourceMetrics[source] ?: SourceMetrics(source)
             sourceMetrics[source] = if (completed) {
@@ -1260,10 +1494,14 @@ object TasteProfileStore {
         isComplete: Boolean,
         isSkip: Boolean,
         bucket: String,
-        now: Long
+        now: Long,
+        browseId: String? = null
     ) {
         val primary = primaryArtist(artist)
-        val key = normalizeArtistKey(primary)
+        val cleanBid = browseId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 64 }
+        val normalizedKey = normalizeArtistKey(primary)
+        val mappedKey = cleanBid?.let { artistIdToKey[it] }?.takeIf { artists.containsKey(it) }
+        val key = mappedKey ?: normalizedKey
         if (key.isBlank() || key == "unknown artist" || key == "various artists") return
         val prev = artists[key]
         val buckets = (prev?.timeBuckets ?: emptyMap()).toMutableMap()
@@ -1300,8 +1538,12 @@ object TasteProfileStore {
             lastSkipMs = if (skipDelta != 0.0) now else (prev?.lastSkipMs ?: now),
             timeBuckets = buckets,
             routeBuckets = routes,
-            dayTypeBuckets = dayTypes
+            dayTypeBuckets = dayTypes,
+            browseId = cleanBid ?: prev?.browseId
         )
+        if (cleanBid != null && !artistIdToKey.containsKey(cleanBid)) {
+            artistIdToKey[cleanBid] = key
+        }
     }
 
     private fun updateLanguageLocked(lang: ScriptLanguage, delta: Double, isPlay: Boolean, now: Long) {
@@ -1330,122 +1572,216 @@ object TasteProfileStore {
             dropKeys.forEach { tracks.remove(it) }
         }
         if (artists.size > MAX_ARTISTS) {
-            val dropKeys = artists.entries.sortedBy { maxOf(it.value.lastLikeMs, it.value.lastListenMs) }.take(artists.size - MAX_ARTISTS).map { it.key }
+            val dropKeys = artists.entries
+                .sortedBy { maxOf(it.value.lastLikeMs, it.value.lastListenMs, it.value.lastSkipMs) }
+                .take(artists.size - MAX_ARTISTS)
+                .map { it.key }
             dropKeys.forEach { artists.remove(it) }
+            artistIdToKey.entries.removeAll { !artists.containsKey(it.value) }
+        }
+        if (artistLanguages.size > MAX_ARTISTS) {
+            val dropLangKeys = artistLanguages.entries
+                .sortedBy { it.value.values.sum() }
+                .take(artistLanguages.size - MAX_ARTISTS)
+                .map { it.key }
+            dropLangKeys.forEach { artistLanguages.remove(it) }
+        }
+        if (pickedAtMs.isNotEmpty()) {
+            val activePicked = coldStartArtists.map { normalizeArtistKey(it) }.toSet()
+            pickedAtMs.keys.retainAll(activePicked)
         }
         val f = fileRef ?: return
         runCatching {
-            val snap = TasteProfileSnapshot(
-                schemaVersion = 2,
-                tracks = tracks.toMap(),
-                artists = artists.toMap(),
-                languages = languages.toMap(),
-                durationPrefs = durationPrefs.toMap(),
-                coldStartLanguages = coldStartLanguages.toList(),
-                coldStartArtists = coldStartArtists.toList(),
-                hasCompletedOnboarding = hasCompletedOnboarding,
-                transitions = transitions.mapValues { it.value.toMap() },
-                updatedAtMs = now
-            )
+            val snap = profileSnapshotLocked(now)
             SafeAtomicFile.writeBytes(f, LocalCrypto.encrypt(gson.toJson(snap), "taste_profile"))
         }.onFailure {
             Log.w(TAG, "Failed saving taste profile: ${it.javaClass.simpleName}")
         }
     }
 
+    private fun profileSnapshotLocked(now: Long) = TasteProfileSnapshot(
+        schemaVersion = 2,
+        tracks = tracks.toMap(),
+        artists = artists.toMap(),
+        languages = languages.toMap(),
+        durationPrefs = durationPrefs.toMap(),
+        coldStartLanguages = coldStartLanguages.toList(),
+        coldStartArtists = coldStartArtists.toList(),
+        hasCompletedOnboarding = hasCompletedOnboarding,
+        transitions = transitions.mapValues { it.value.toMap() },
+        updatedAtMs = now,
+        pickedAtMs = pickedAtMs.toMap(),
+        artistLanguages = artistLanguages.toMap(),
+        langOutcomes = langOutcomes.toMap()
+    )
+
+    private fun metricsSnapshotLocked(now: Long) = MetricsSnapshot(
+        sources = sourceMetrics.toMap(),
+        updatedAtMs = now,
+        rankerVersion = CURRENT_RANKER_VERSION,
+        slotStats = slotStats.toMap(),
+        songImpressions = songImpressions.toMap(),
+        recLog = recLog.toList()
+    )
+
     private fun saveMetricsLocked() {
         val mf = metricsFileRef ?: return
         runCatching {
-            val snap = MetricsSnapshot(
-                sources = sourceMetrics.toMap(),
-                updatedAtMs = System.currentTimeMillis(),
-                rankerVersion = CURRENT_RANKER_VERSION,
-                slotStats = slotStats.toMap(),
-                songImpressions = songImpressions.toMap()
-            )
+            val snap = metricsSnapshotLocked(System.currentTimeMillis())
             SafeAtomicFile.writeBytes(mf, LocalCrypto.encrypt(gson.toJson(snap), "taste_metrics"))
         }.onFailure {
             Log.w(TAG, "Failed saving rec metrics: ${it.javaClass.simpleName}")
         }
     }
 
+    /** Byte-for-byte copy, made once, before anything overwrites the original. */
+    private fun copyOnce(f: File, bytes: ByteArray, suffix: String) {
+        runCatching {
+            val copy = File(f.path + suffix)
+            if (!copy.exists()) copy.writeBytes(bytes)
+        }
+    }
+
     private fun loadFromDisk(f: File) {
         if (!f.exists()) return
+        var original: ByteArray? = null
         runCatching {
             val bytes = SafeAtomicFile.readBytes(f)
-            val raw = when (val dec = LocalCrypto.decryptResult(bytes, "taste_profile")) {
-                is DecryptResult.Success -> {
-                    if (dec.needsReencrypt) {
-                        runCatching { SafeAtomicFile.writeBytes(f, LocalCrypto.encrypt(dec.plainText, "taste_profile")) }
-                    }
-                    dec.plainText
-                }
-                else -> return
+            original = bytes
+            val dec = LocalCrypto.decryptResult(bytes, "taste_profile")
+            if (dec !is DecryptResult.Success) {
+                copyOnce(f, bytes, CORRUPT_SUFFIX)
+                return
             }
-            val snap = gson.fromJson(raw, TasteProfileSnapshot::class.java) ?: return
-            tracks.clear()
-            tracks.putAll(snap.tracks ?: emptyMap())
-            artists.clear()
-            if (snap.schemaVersion < 2) {
-                // Migrate v1 snapshot cleanly: re-key using fixed primaryArtist & move rawScore into listenScore
-                (snap.artists ?: emptyMap()).values.forEach { old ->
-                    val fixedName = primaryArtist(old.name).ifBlank { old.name }
-                    val fixedKey = normalizeArtistKey(fixedName)
-                    if (fixedKey.isNotBlank()) {
-                        val ts = old.lastInteractedMs.takeIf { it > 0L } ?: snap.updatedAtMs
-                        artists[fixedKey] = ArtistSignal(
-                            name = fixedName,
-                            listenScore = old.rawScore.coerceIn(0.0, 25.0),
-                            playCount = old.playCount,
-                            skipCount = old.skipCount,
-                            lastListenMs = ts,
-                            timeBuckets = old.timeBuckets
-                        )
-                    }
-                }
-            } else {
-                artists.putAll(snap.artists ?: emptyMap())
+            // Only v773+ files contain "pickedAtMs"
+            if (!dec.plainText.contains("\"pickedAtMs\"")) copyOnce(f, bytes, BACKUP_SUFFIX)
+            if (dec.needsReencrypt) {
+                runCatching { SafeAtomicFile.writeBytes(f, LocalCrypto.encrypt(dec.plainText, "taste_profile")) }
             }
-            languages.clear()
-            languages.putAll(snap.languages ?: emptyMap())
-            durationPrefs.clear()
-            durationPrefs.putAll(snap.durationPrefs ?: emptyMap())
-            coldStartLanguages.clear()
-            coldStartLanguages.addAll(snap.coldStartLanguages ?: emptyList())
-            coldStartArtists.clear()
-            hasCompletedOnboarding = false
-            coldStartArtists.addAll(snap.coldStartArtists ?: emptyList())
-            hasCompletedOnboarding = snap.hasCompletedOnboarding
-            transitions.clear()
-            (snap.transitions ?: emptyMap()).forEach { (k, v) ->
-                if (v != null) transitions[k] = v.toMutableMap()
-            }
+            val snap = gson.fromJson(dec.plainText, TasteProfileSnapshot::class.java) ?: return
+            applyProfileLocked(snap)
+            // Persist at once, otherwise the pick timestamps reset on every launch
+            if (migratePickedLocked(System.currentTimeMillis())) trimAndSaveLocked(System.currentTimeMillis())
         }.onFailure {
+            original?.let { bytes -> copyOnce(f, bytes, CORRUPT_SUFFIX) }
             Log.w(TAG, "Failed loading taste profile: ${it.javaClass.simpleName}")
         }
     }
 
+    private fun migratePickedLocked(now: Long): Boolean {
+        var changed = false
+        coldStartArtists.map { normalizeArtistKey(it) }.filter { it.isNotEmpty() }.forEach {
+            if (it !in pickedAtMs) {
+                pickedAtMs[it] = now
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    // Gson can leave "non-null" fields null, so every collection is treated as nullable here
+    @Suppress("USELESS_ELVIS", "UNNECESSARY_SAFE_CALL", "SENSELESS_COMPARISON")
+    private fun applyProfileLocked(snap: TasteProfileSnapshot) {
+        tracks.clear()
+        (snap.tracks ?: emptyMap()).forEach { (k, v) ->
+            if (k != null && v != null) tracks[k] = v
+        }
+        artists.clear()
+        artistIdToKey.clear()
+        if (snap.schemaVersion < 2) {
+            // Migrate v1 snapshot cleanly: re-key using fixed primaryArtist & move rawScore into listenScore
+            (snap.artists ?: emptyMap()).values.forEach { old ->
+                if (old == null || old.name == null) return@forEach
+                val fixedName = primaryArtist(old.name).ifBlank { old.name }
+                val fixedKey = normalizeArtistKey(fixedName)
+                if (fixedKey.isNotBlank()) {
+                    val ts = old.lastInteractedMs.takeIf { it > 0L } ?: snap.updatedAtMs
+                    artists[fixedKey] = ArtistSignal(
+                        name = fixedName,
+                        listenScore = old.rawScore.coerceIn(0.0, 25.0),
+                        playCount = old.playCount,
+                        skipCount = old.skipCount,
+                        lastListenMs = ts,
+                        timeBuckets = (old.timeBuckets ?: emptyMap()).filter { (bk, bv) -> bk != null && bv != null }
+                    )
+                }
+            }
+        } else {
+            (snap.artists ?: emptyMap()).forEach { (k, v) ->
+                if (k != null && v != null) {
+                    val cleanBuckets = (v.timeBuckets ?: emptyMap()).filter { (bk, bv) -> bk != null && bv != null }
+                    artists[k] = if (v.timeBuckets == null || cleanBuckets.size != v.timeBuckets.size) v.copy(timeBuckets = cleanBuckets) else v
+                }
+            }
+        }
+        languages.clear()
+        (snap.languages ?: emptyMap()).forEach { (k, v) ->
+            if (k != null && v != null) languages[k] = v
+        }
+        durationPrefs.clear()
+        (snap.durationPrefs ?: emptyMap()).forEach { (k, v) ->
+            if (k != null && v != null) durationPrefs[k] = v
+        }
+        coldStartLanguages.clear()
+        coldStartLanguages.addAll((snap.coldStartLanguages ?: emptyList()).filterNotNull())
+        coldStartArtists.clear()
+        coldStartArtists.addAll((snap.coldStartArtists ?: emptyList()).filterNotNull())
+        hasCompletedOnboarding = snap.hasCompletedOnboarding
+        transitions.clear()
+        (snap.transitions ?: emptyMap()).forEach { (k, v) ->
+            if (k != null && v != null) {
+                val clean = v.filter { (tk, tv) -> tk != null && tv != null }.toMutableMap()
+                if (clean.isNotEmpty()) transitions[k] = clean
+            }
+        }
+        pickedAtMs.clear()
+        snap.pickedAtMs?.forEach { (k, v) -> if (k != null && v != null) pickedAtMs[k] = v }
+        artists.forEach { (k, sig) ->
+            val bid = sig.browseId?.trim()
+            if (!bid.isNullOrEmpty()) artistIdToKey[bid] = k
+        }
+        artistLanguages.clear()
+        snap.artistLanguages?.forEach { (k, v) ->
+            if (k != null && v != null) {
+                val clean = v.filter { (lk, lv) -> lk != null && lv != null }
+                if (clean.isNotEmpty()) artistLanguages[k] = clean
+            }
+        }
+        langOutcomes.clear()
+        snap.langOutcomes?.forEach { (k, v) -> if (k != null && v != null) langOutcomes[k] = v }
+    }
+
+    @Suppress("USELESS_ELVIS", "UNNECESSARY_SAFE_CALL", "SENSELESS_COMPARISON")
+    private fun applyMetricsLocked(snap: MetricsSnapshot) {
+        sourceMetrics.clear()
+        snap.sources?.forEach { (k, v) -> if (k != null && v != null) sourceMetrics[k] = v }
+        slotStats.clear()
+        snap.slotStats?.forEach { (k, v) -> if (k != null && v != null) slotStats[k] = v }
+        songImpressions.clear()
+        snap.songImpressions?.forEach { (k, v) -> if (k != null && v != null) songImpressions[k] = v }
+        recLog.clear()
+        snap.recLog?.let { recLog.addAll(it.filterNotNull().takeLast(MAX_REC_LOG)) }
+    }
+
     private fun loadMetricsFromDisk(mf: File) {
         if (!mf.exists()) return
+        var original: ByteArray? = null
         runCatching {
             val bytes = SafeAtomicFile.readBytes(mf)
-            val raw = when (val dec = LocalCrypto.decryptResult(bytes, "taste_metrics")) {
-                is DecryptResult.Success -> {
-                    if (dec.needsReencrypt) {
-                        runCatching { SafeAtomicFile.writeBytes(mf, LocalCrypto.encrypt(dec.plainText, "taste_metrics")) }
-                    }
-                    dec.plainText
-                }
-                else -> return
+            original = bytes
+            val dec = LocalCrypto.decryptResult(bytes, "taste_metrics")
+            if (dec !is DecryptResult.Success) {
+                copyOnce(mf, bytes, CORRUPT_SUFFIX)
+                return
             }
-            val snap = gson.fromJson(raw, MetricsSnapshot::class.java) ?: return
-            sourceMetrics.clear()
-            sourceMetrics.putAll(snap.sources ?: emptyMap())
-            slotStats.clear()
-            snap.slotStats?.let { slotStats.putAll(it) }
-            songImpressions.clear()
-            snap.songImpressions?.let { songImpressions.putAll(it) }
+            if (!dec.plainText.contains("\"recLog\"")) copyOnce(mf, bytes, BACKUP_SUFFIX)
+            if (dec.needsReencrypt) {
+                runCatching { SafeAtomicFile.writeBytes(mf, LocalCrypto.encrypt(dec.plainText, "taste_metrics")) }
+            }
+            val snap = gson.fromJson(dec.plainText, MetricsSnapshot::class.java) ?: return
+            applyMetricsLocked(snap)
         }.onFailure {
+            original?.let { bytes -> copyOnce(mf, bytes, CORRUPT_SUFFIX) }
             Log.w(TAG, "Failed loading rec metrics: ${it.javaClass.simpleName}")
         }
     }
