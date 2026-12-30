@@ -1679,88 +1679,121 @@ object TasteProfileStore {
         return changed
     }
 
-    // Gson can leave "non-null" fields null, so every collection is treated as nullable here
-    @Suppress("USELESS_ELVIS", "UNNECESSARY_SAFE_CALL", "SENSELESS_COMPARISON")
+    @Suppress("UNCHECKED_CAST")
+    private fun <K : Any, V : Any> safePutAll(dest: MutableMap<K, V>, src: Map<K, V>?) {
+        if (src == null) return
+        for (entry in (src as Map<*, *>).entries) {
+            val k = entry.key
+            val v = entry.value
+            if (k != null && v != null) dest[k as K] = v as V
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <K : Any, V : Any> safeCopyMap(src: Map<K, V>?): MutableMap<K, V> {
+        val out = LinkedHashMap<K, V>()
+        safePutAll(out, src)
+        return out
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T : Any> safeCopyList(src: List<T>?): List<T> {
+        if (src == null) return emptyList()
+        val out = ArrayList<T>()
+        for (item in (src as List<*>)) {
+            if (item != null) out.add(item as T)
+        }
+        return out
+    }
+
+    // Gson can leave "non-null" fields and map entries null, so iterate via erased Map<*, *>/List<*>
+    @Suppress("USELESS_ELVIS", "UNNECESSARY_SAFE_CALL", "SENSELESS_COMPARISON", "UNCHECKED_CAST")
     private fun applyProfileLocked(snap: TasteProfileSnapshot) {
         tracks.clear()
-        (snap.tracks ?: emptyMap()).forEach { (k, v) ->
-            if (k != null && v != null) tracks[k] = v
-        }
+        safePutAll(tracks, snap.tracks)
         artists.clear()
         artistIdToKey.clear()
         if (snap.schemaVersion < 2) {
             // Migrate v1 snapshot cleanly: re-key using fixed primaryArtist & move rawScore into listenScore
-            (snap.artists ?: emptyMap()).values.forEach { old ->
-                if (old == null || old.name == null) return@forEach
-                val fixedName = primaryArtist(old.name).ifBlank { old.name }
-                val fixedKey = normalizeArtistKey(fixedName)
-                if (fixedKey.isNotBlank()) {
-                    val ts = old.lastInteractedMs.takeIf { it > 0L } ?: snap.updatedAtMs
-                    artists[fixedKey] = ArtistSignal(
-                        name = fixedName,
-                        listenScore = old.rawScore.coerceIn(0.0, 25.0),
-                        playCount = old.playCount,
-                        skipCount = old.skipCount,
-                        lastListenMs = ts,
-                        timeBuckets = (old.timeBuckets ?: emptyMap()).filter { (bk, bv) -> bk != null && bv != null }
-                    )
+            val rawArtists = snap.artists as Map<*, *>?
+            if (rawArtists != null) {
+                for (entry in rawArtists.entries) {
+                    val old = entry.value as? ArtistSignal ?: continue
+                    val oldName = (old.name as Any?) as? String ?: continue
+                    val fixedName = primaryArtist(oldName).ifBlank { oldName }
+                    val fixedKey = normalizeArtistKey(fixedName)
+                    if (fixedKey.isNotBlank()) {
+                        val ts = old.lastInteractedMs.takeIf { it > 0L } ?: snap.updatedAtMs
+                        artists[fixedKey] = ArtistSignal(
+                            name = fixedName,
+                            listenScore = old.rawScore.coerceIn(0.0, 25.0),
+                            playCount = old.playCount,
+                            skipCount = old.skipCount,
+                            lastListenMs = ts,
+                            timeBuckets = safeCopyMap(old.timeBuckets)
+                        )
+                    }
                 }
             }
         } else {
-            (snap.artists ?: emptyMap()).forEach { (k, v) ->
-                if (k != null && v != null) {
-                    val cleanBuckets = (v.timeBuckets ?: emptyMap()).filter { (bk, bv) -> bk != null && bv != null }
-                    artists[k] = if (v.timeBuckets == null || cleanBuckets.size != v.timeBuckets.size) v.copy(timeBuckets = cleanBuckets) else v
+            val rawArtists = snap.artists as Map<*, *>?
+            if (rawArtists != null) {
+                for (entry in rawArtists.entries) {
+                    val k = entry.key as? String ?: continue
+                    val v = entry.value as? ArtistSignal ?: continue
+                    artists[k] = v.copy(timeBuckets = safeCopyMap(v.timeBuckets))
                 }
             }
         }
         languages.clear()
-        (snap.languages ?: emptyMap()).forEach { (k, v) ->
-            if (k != null && v != null) languages[k] = v
-        }
+        safePutAll(languages, snap.languages)
         durationPrefs.clear()
-        (snap.durationPrefs ?: emptyMap()).forEach { (k, v) ->
-            if (k != null && v != null) durationPrefs[k] = v
-        }
+        safePutAll(durationPrefs, snap.durationPrefs)
         coldStartLanguages.clear()
-        coldStartLanguages.addAll((snap.coldStartLanguages ?: emptyList()).filterNotNull())
+        coldStartLanguages.addAll(safeCopyList(snap.coldStartLanguages))
         coldStartArtists.clear()
-        coldStartArtists.addAll((snap.coldStartArtists ?: emptyList()).filterNotNull())
+        coldStartArtists.addAll(safeCopyList(snap.coldStartArtists))
         hasCompletedOnboarding = snap.hasCompletedOnboarding
         transitions.clear()
-        (snap.transitions ?: emptyMap()).forEach { (k, v) ->
-            if (k != null && v != null) {
-                val clean = v.filter { (tk, tv) -> tk != null && tv != null }.toMutableMap()
+        val rawTrans = snap.transitions as Map<*, *>?
+        if (rawTrans != null) {
+            for (entry in rawTrans.entries) {
+                val k = entry.key as? String ?: continue
+                val v = entry.value as? Map<String, Int> ?: continue
+                val clean = safeCopyMap(v)
                 if (clean.isNotEmpty()) transitions[k] = clean
             }
         }
         pickedAtMs.clear()
-        snap.pickedAtMs?.forEach { (k, v) -> if (k != null && v != null) pickedAtMs[k] = v }
+        safePutAll(pickedAtMs, snap.pickedAtMs)
         artists.forEach { (k, sig) ->
             val bid = sig.browseId?.trim()
             if (!bid.isNullOrEmpty()) artistIdToKey[bid] = k
         }
         artistLanguages.clear()
-        snap.artistLanguages?.forEach { (k, v) ->
-            if (k != null && v != null) {
-                val clean = v.filter { (lk, lv) -> lk != null && lv != null }
+        val rawArtistLangs = snap.artistLanguages as Map<*, *>?
+        if (rawArtistLangs != null) {
+            for (entry in rawArtistLangs.entries) {
+                val k = entry.key as? String ?: continue
+                val v = entry.value as? Map<String, Double> ?: continue
+                val clean = safeCopyMap(v)
                 if (clean.isNotEmpty()) artistLanguages[k] = clean
             }
         }
         langOutcomes.clear()
-        snap.langOutcomes?.forEach { (k, v) -> if (k != null && v != null) langOutcomes[k] = v }
+        safePutAll(langOutcomes, snap.langOutcomes)
     }
 
     @Suppress("USELESS_ELVIS", "UNNECESSARY_SAFE_CALL", "SENSELESS_COMPARISON")
     private fun applyMetricsLocked(snap: MetricsSnapshot) {
         sourceMetrics.clear()
-        snap.sources?.forEach { (k, v) -> if (k != null && v != null) sourceMetrics[k] = v }
+        safePutAll(sourceMetrics, snap.sources)
         slotStats.clear()
-        snap.slotStats?.forEach { (k, v) -> if (k != null && v != null) slotStats[k] = v }
+        safePutAll(slotStats, snap.slotStats)
         songImpressions.clear()
-        snap.songImpressions?.forEach { (k, v) -> if (k != null && v != null) songImpressions[k] = v }
+        safePutAll(songImpressions, snap.songImpressions)
         recLog.clear()
-        snap.recLog?.let { recLog.addAll(it.filterNotNull().takeLast(MAX_REC_LOG)) }
+        recLog.addAll(safeCopyList(snap.recLog).takeLast(MAX_REC_LOG))
     }
 
     private fun loadMetricsFromDisk(mf: File) {
